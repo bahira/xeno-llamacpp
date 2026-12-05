@@ -1,0 +1,14 @@
+CC      ?= gcc
+CFLAGS  ?= -O3 -march=native -mbmi2 -Wall -Wextra
+LDLIBS  ?= -lm
+
+test_xeno_types: test_xeno_types.c xeno_ggml_types.h xeno_q6q8.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDLIBS)
+
+.PHONY: run clean
+
+run: test_xeno_types
+	./test_xeno_types
+
+clean:
+	rm -f test_xeno_types test_xeno_types.exe

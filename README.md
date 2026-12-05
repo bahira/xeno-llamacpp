@@ -5,30 +5,69 @@ llama.cpp / ggml.
 
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-## Status: not implemented
+## Status
 
-Nothing is built here yet. This repository is the home for the integration when
-it lands. What exists today:
+- **CPU reference types: implemented and verified** in
+  [`xeno_ggml_types.h`](xeno_ggml_types.h): ggml-style fixed blocks
+  (32 weights), type traits, `quantize_row` / `dequantize_row`, and scalar dot
+  products, plus an AVX2 Q8 dot. Tested by [`test_xeno_types.c`](test_xeno_types.c).
+- **llama.cpp patch: not applied.** llama.cpp is not vendored here, so the type
+  is not registered in `ggml`; the header mirrors the ggml contract (block size,
+  type size, dequantize, vec_dot) so it can be dropped into a type table.
+- **CUDA GEMV: not here** (see [xeno-gpu](https://github.com/bahira/xeno-gpu)).
+- The format library is vendored unchanged as
+  [`xeno_q6q8.h`](xeno_q6q8.h) (from XENO-2765 `usecases/xeno_q6q8`, SHA-256
+  `79E3A492...1E3F6`).
 
-- The **format library** (header-only C) is [xeno-q6q8](https://github.com/bahira/xeno-q6q8):
-  Q6 packs four weights into one `sm2` byte plus a `uint16` exponent code; Q8 is
-  `[code:4 | sign:1 | mant3:3]` per weight. Decode is exact and deterministic;
-  the format itself is lossy.
-- The **CUDA GEMV** for Q6/Q8 was prototyped in the Codex v3.0 notebook and is
-  not extracted yet (see [xeno-gpu](https://github.com/bahira/xeno-gpu)).
-- Real-model JSON: Q6 `cos=0.990750`, Q8 `cos=0.995779` on Qwen2.5-0.5B `down_proj`.
+## Layout
 
-## Plan
+32 weights per block:
 
-1. Add `GGML_TYPE_XENO_Q6/Q8` to `ggml` (type traits, size, dequantize).
-2. Reference CPU dot product, then the AVX2 kernel.
-3. CUDA `dequantize_mul_mat_vec`.
-4. Compare perplexity and VRAM against `Q6_K` / `Q8_0`.
+| type | block | bytes | bits/weight |
+|---|---|---:|---:|
+| `xeno_q6` | `uint8 sm2[8] + uint16 exp[8]` | 24 | 6.0 |
+| `xeno_q8` | `uint8 qs[32]` | 32 | 8.0 |
+
+The 16-byte exponent LUT is per tensor and is passed to every function.
+
+## Measured on this machine (i7-7660U, 2 cores, WSL Ubuntu, gcc 13.3)
+
+64 Ki synthetic weights with a realistic exponent spread:
+
+| check | result |
+|---|---|
+| Q6 cosine / max abs error | 0.993487 / 3.12e+01 |
+| Q8 cosine / max abs error | 0.999590 / 8.11e+00 |
+| Q6 packing deterministic | yes |
+| Q6 dot vs dequantized reference | rel. 9.2e-07 |
+| Q8 dot vs dequantized reference | rel. 3.6e-08 |
+| Q8 AVX2 dot vs scalar | rel. 9.0e-07 |
+
+Clean under ASan + UBSan. The large absolute errors are on the biggest
+exponents: Q6 keeps one mantissa bit, so a value near 128 can be off by ~25%.
+That is the format's lossiness, not a decode bug (decode is exact and
+deterministic).
 
 ## Honest limits
 
 - The format is **lossy**: it approximates weights, it is not a lossless codec.
-- No llama.cpp patch exists yet; this README is the only content.
+- No llama.cpp patch exists: nothing here changes a real model or measures
+  perplexity/VRAM against `Q6_K` / `Q8_0`.
+- The dot products take F32 activations. Quantizing activations to XENO Q8 would
+  need the LUT to cover the activation exponents, which is a design question the
+  reference does not settle.
+- The Q6 dot has no AVX2 kernel yet.
+
+## Build and run
+
+Linux or WSL (POSIX, AVX2 + BMI2):
+
+```bash
+gcc -O3 -march=native -mbmi2 test_xeno_types.c -o test_xeno_types -lm
+./test_xeno_types
+```
+
+Exits 0 when every check passes.
 
 ## License
 
