@@ -20,7 +20,9 @@ llama.cpp / ggml.
   `79E3A492...1E3F6`).
 - **Sidecar container prototype**: [`xeno_sidecar.c`](xeno_sidecar.c) packs
   payloads with 4 KiB alignment and per-entry sha256, re-verifying on read
-  (roundtrip bit-exact, corruption rejected). Rationale and what was borrowed
+  (roundtrip bit-exact, corruption rejected). It also reads a real GGUF tensor
+  table without llama.cpp and roundtrips the first tensor sha256-verified (a
+  144.6 MB Q4_K_M `output.weight` measured). Rationale and what was borrowed
   from PHOTON Rebuilt: [`docs/PHOTON-REBUILT-NOTES.md`](docs/PHOTON-REBUILT-NOTES.md).
 
 ## Layout

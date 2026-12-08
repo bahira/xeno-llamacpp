@@ -200,8 +200,105 @@ static int xsc_unpack(const char* path, int* out_n, char names[][64],
     return 1;
 }
 
+// --- real GGUF reader (no llama.cpp needed) ---
+// Reads the tensor table of a GGUF v2/v3 file and returns the raw bytes of the
+// first tensor. The byte span of a tensor is derived from the neighbouring
+// tensor offsets (or the file end) instead of a ggml type table, so it works
+// for every quant type:
+// shortcut: span = next-greater offset - offset; correct for well-formed
+// GGUFs with the tensors stored contiguously, upgrade to a type table if a
+// caller ever needs exact per-type sizes.
+static int rd_bytes(FILE* f, void* p, size_t n) { return fread(p, 1, n, f) == n; }
+static int rd_u32(FILE* f, uint32_t* v) {
+    uint8_t b[4]; if (!rd_bytes(f, b, 4)) return 0;
+    *v = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24; return 1;
+}
+static int rd_u64(FILE* f, uint64_t* v) {
+    uint8_t b[8]; if (!rd_bytes(f, b, 8)) return 0; *v = get_u64le(b); return 1;
+}
+static int rd_str(FILE* f, char** out) {
+    uint64_t n; if (!rd_u64(f, &n) || n > (1u << 20)) return 0;
+    char* s = malloc(n + 1); if (!s) return 0;
+    if (!rd_bytes(f, s, n)) { free(s); return 0; }
+    s[n] = 0; *out = s; return 1;
+}
+// skip one GGUF metadata value of type t
+static int skip_val(FILE* f, uint32_t t) {
+    uint64_t n; uint32_t et;
+    switch (t) {
+    case 0: case 1: case 7: return fseek(f, 1, SEEK_CUR) == 0;
+    case 2: case 3: return fseek(f, 2, SEEK_CUR) == 0;
+    case 4: case 5: case 6: return fseek(f, 4, SEEK_CUR) == 0;
+    case 10: case 11: case 12: return fseek(f, 8, SEEK_CUR) == 0;
+    case 8: return rd_u64(f, &n) && fseek(f, (long)n, SEEK_CUR) == 0;
+    case 9:
+        if (!rd_u32(f, &et) || !rd_u64(f, &n)) return 0;
+        for (uint64_t i = 0; i < n; i++) if (!skip_val(f, et)) return 0;
+        return 1;
+    default: return 0;
+    }
+}
+static int gguf_first_tensor(const char* path, char name[64], uint8_t** data, size_t* size) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t magic[4]; uint32_t ver, alignment = 32; uint64_t nt, nkv;
+    if (!rd_bytes(f, magic, 4) || memcmp(magic, "GGUF", 4) != 0 || !rd_u32(f, &ver) ||
+        !rd_u64(f, &nt) || !rd_u64(f, &nkv) || nt == 0) { fclose(f); return 0; }
+    for (uint64_t i = 0; i < nkv; i++) {
+        char* key; uint32_t t;
+        if (!rd_str(f, &key) || !rd_u32(f, &t)) { fclose(f); return 0; }
+        if (strcmp(key, "general.alignment") == 0 && t == 4) {
+            if (!rd_u32(f, &alignment)) { free(key); fclose(f); return 0; }
+        } else if (!skip_val(f, t)) { free(key); fclose(f); return 0; }
+        free(key);
+    }
+    char** names = calloc(nt, sizeof(char*)); uint64_t* offs = calloc(nt, sizeof(uint64_t));
+    if (!names || !offs) { free(names); free(offs); fclose(f); return 0; }
+    for (uint64_t i = 0; i < nt; i++) {
+        uint32_t nd, ty; uint64_t off;
+        if (!rd_str(f, &names[i]) || !rd_u32(f, &nd)) { fclose(f); return 0; }
+        for (uint32_t d = 0; d < nd; d++) { uint64_t dim; if (!rd_u64(f, &dim)) { fclose(f); return 0; } }
+        if (!rd_u32(f, &ty) || !rd_u64(f, &off)) { fclose(f); return 0; }
+        offs[i] = off;
+    }
+    long infos_end = ftell(f);
+    uint64_t data_start = align_up((uint64_t)infos_end, alignment);
+    fseek(f, 0, SEEK_END); uint64_t file_end = (uint64_t)ftell(f);
+    uint64_t span_end = file_end - data_start;
+    for (uint64_t i = 0; i < nt; i++) if (offs[i] > offs[0] && offs[i] < span_end) span_end = offs[i];
+    uint64_t span = span_end - offs[0];
+    uint8_t* buf = malloc(span ? span : 1);
+    int ok = buf && fseek(f, (long)(data_start + offs[0]), SEEK_SET) == 0 &&
+             rd_bytes(f, buf, span);
+    fclose(f);
+    if (ok) {
+        snprintf(name, 64, "%s", names[0]);
+        *data = buf; *size = span;
+    } else free(buf);
+    for (uint64_t i = 0; i < nt; i++) free(names[i]);
+    free(names); free(offs);
+    return ok;
+}
+
 // --- self-test ---
-int main(void) {
+int main(int argc, char** argv) {
+    if (argc > 1) {  // real GGUF mode: pack one real tensor, read it back verified
+        const char* path = "xeno_sidecar_test.bin";
+        char tname[64]; uint8_t* tdata; size_t tsize;
+        if (!gguf_first_tensor(argv[1], tname, &tdata, &tsize)) { printf("FAIL: gguf read\n"); return 1; }
+        const char* names[1] = { tname };
+        const uint8_t* blobs[1] = { tdata };
+        size_t sizes[1] = { tsize };
+        int ok = xsc_pack(path, 1, names, blobs, sizes);
+        char rnames[16][64]; uint8_t* rb[16]; size_t rs[16]; int rn = 0;
+        ok = ok && xsc_unpack(path, &rn, rnames, rb, rs) && rn == 1 &&
+             rs[0] == tsize && memcmp(rb[0], tdata, tsize) == 0 && strcmp(rnames[0], tname) == 0;
+        for (int i = 0; i < rn; i++) free(rb[i]);
+        remove(path); free(tdata);
+        printf("%s: real GGUF tensor '%s' (%zu bytes) packed and read back sha256-verified\n",
+               ok ? "PASS" : "FAIL", tname, tsize);
+        return ok ? 0 : 1;
+    }
     const char* path = "xeno_sidecar_test.bin";
     uint8_t a[100], b[5000];
     for (int i = 0; i < 100; i++) a[i] = (uint8_t)(i * 7 + 3);

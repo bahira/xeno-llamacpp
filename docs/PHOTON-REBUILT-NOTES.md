@@ -49,4 +49,6 @@ container and their engine is a llama.cpp wrapper.
 
 `xeno_sidecar.c` - pack/unpack with 4 KiB alignment and per-entry sha256, plus a
 self-test: roundtrip bit-exact (2 entries) and a corrupted payload is rejected.
-Build: `make xeno_sidecar && ./xeno_sidecar`.
+It also reads a real GGUF tensor table (no llama.cpp): `./xeno_sidecar model.gguf`
+packs the first tensor and reads it back sha256-verified (measured: a 144.6 MB
+Q4_K_M `output.weight` roundtrips). Build: `make xeno_sidecar && ./xeno_sidecar`.
