@@ -5,10 +5,13 @@ LDLIBS  ?= -lm
 test_xeno_types: test_xeno_types.c xeno_ggml_types.h xeno_q6q8.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDLIBS)
 
+xeno_sidecar: xeno_sidecar.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDLIBS)
+
 .PHONY: run clean
 
 run: test_xeno_types
 	./test_xeno_types
 
 clean:
-	rm -f test_xeno_types test_xeno_types.exe
+	rm -f test_xeno_types test_xeno_types.exe xeno_sidecar xeno_sidecar.exe

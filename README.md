@@ -18,6 +18,10 @@ llama.cpp / ggml.
 - The format library is vendored unchanged as
   [`xeno_q6q8.h`](xeno_q6q8.h) (from XENO-2765 `usecases/xeno_q6q8`, SHA-256
   `79E3A492...1E3F6`).
+- **Sidecar container prototype**: [`xeno_sidecar.c`](xeno_sidecar.c) packs
+  payloads with 4 KiB alignment and per-entry sha256, re-verifying on read
+  (roundtrip bit-exact, corruption rejected). Rationale and what was borrowed
+  from PHOTON Rebuilt: [`docs/PHOTON-REBUILT-NOTES.md`](docs/PHOTON-REBUILT-NOTES.md).
 
 ## Layout
 
