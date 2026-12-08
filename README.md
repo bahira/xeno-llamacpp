@@ -54,11 +54,32 @@ exponents: Q6 keeps one mantissa bit, so a value near 128 can be off by ~25%.
 That is the format's lossiness, not a decode bug (decode is exact and
 deterministic).
 
+## End-to-end perplexity (measured)
+
+Qwen2.5-0.5B-Instruct, 512 tokens of real English prose, every `Linear` weight
+quantized with this repo's codec then dequantized back (`ppl_xeno_q6q8.c` +
+`ppl_xeno_q6q8.py`, WSL + Windows Python):
+
+| type | PPL fp32 | PPL quantized | ratio | weight cos |
+|---|---:|---:|---:|---:|
+| xeno_q8 | 31.387 | 466.387 | **14.86x** | 0.9997 |
+| xeno_q6 | 31.387 | 706.148 | **22.50x** | 0.9945 |
+
+High weight cosine is misleading: the per-weight **relative** error is ~2-3%
+(Q8) and ~8-11% (Q6), spread uniformly across magnitudes, and it compounds over
+24 layers into a 15-22x perplexity blow-up. The LUT also covers only exponents
+112-126 on a real tensor, so weights outside that range are coded to zero. These
+formats, as designed, are not usable for inference - a quality result that only
+the end-to-end test could show.
+
 ## Honest limits
 
 - The format is **lossy**: it approximates weights, it is not a lossless codec.
-- No llama.cpp patch exists: nothing here changes a real model or measures
-  perplexity/VRAM against `Q6_K` / `Q8_0`.
+- No llama.cpp patch exists: nothing here changes a real model's runtime. The
+  perplexity above is measured by swapping dequantized weights in PyTorch, not
+  by running llama.cpp, and there is no VRAM comparison against `Q6_K` / `Q8_0`.
+- The measured perplexity (15-22x) says these Q6/Q8 designs are not yet usable
+  for inference; the lossiness needs to drop before any integration.
 - The dot products take F32 activations. Quantizing activations to XENO Q8 would
   need the LUT to cover the activation exponents, which is a design question the
   reference does not settle.
