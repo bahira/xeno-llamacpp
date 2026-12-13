@@ -1,0 +1,51 @@
+name: OmniBridge Flash-Loan Callback
+
+on:
+  workflow_call:
+    inputs:
+      job_id:
+        required: true
+        type: string
+      status:
+        required: true
+        type: string
+      log_path:
+        required: false
+        type: string
+        default: output.log
+    secrets:
+      GEMINI_BRIDGE_URL:
+        required: true
+      GEMINI_BRIDGE_SECRET:
+        required: true
+
+jobs:
+  callback:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compact Telemetry & Full Artifact Callback
+        env:
+          BRIDGE_URL: ${{ secrets.GEMINI_BRIDGE_URL }}
+          BRIDGE_SECRET: ${{ secrets.GEMINI_BRIDGE_SECRET }}
+          JOB_ID: ${{ inputs.job_id }}
+          STATUS: ${{ inputs.status }}
+          LOG_PATH: ${{ inputs.log_path }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          SUMMARY=$(tail -n 15 "$LOG_PATH" 2>/dev/null | tr '\n' ' ' | cut -c 1-600 || echo "No output")
+          FILE_B64=$(base64 -w 0 "$LOG_PATH" 2>/dev/null || echo "")
+          PAYLOAD=$(jq -n \
+            --arg secret "$BRIDGE_SECRET" \
+            --arg job_id "$JOB_ID" \
+            --arg status "$STATUS" \
+            --arg run_url "$RUN_URL" \
+            --arg log "$SUMMARY" \
+            --arg file_name "${JOB_ID}_output.log" \
+            --arg file_mime "text/plain" \
+            --arg file_b64 "$FILE_B64" \
+            '{secret:$secret, job_id:$job_id, status:$status, run_url:$run_url, log:$log, file_name:$file_name, file_mime:$file_mime, file_b64:$file_b64}')
+          for attempt in 1 2 3; do
+            RESP=$(curl -sS -L -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$BRIDGE_URL" 2>&1) && break
+            sleep $((attempt * 2))
+          done
+          echo "$RESP" | head -c 300
