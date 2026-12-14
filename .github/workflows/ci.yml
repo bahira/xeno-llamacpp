@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: gcc --version
+
+      - name: Build (strict, Makefile flags)
+        run: |
+          gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror test_xeno_types.c -o test_xeno_types -lm
+          gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror xeno_sidecar.c -o xeno_sidecar -lm
+
+      - name: Type tests
+        run: ./test_xeno_types
+
+      - name: Sidecar self-test
+        run: ./xeno_sidecar
+
+      - name: ASAN/UBSAN
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            test_xeno_types.c -o test_xeno_types_asan -lm
+          ./test_xeno_types_asan
+          gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            xeno_sidecar.c -o xeno_sidecar_asan -lm
+          ./xeno_sidecar_asan
