@@ -11,6 +11,14 @@ llama.cpp / ggml.
   [`xeno_ggml_types.h`](xeno_ggml_types.h): ggml-style fixed blocks
   (32 weights), type traits, `quantize_row` / `dequantize_row`, and scalar dot
   products, plus an AVX2 Q8 dot. Tested by [`test_xeno_types.c`](test_xeno_types.c).
+- **Lossless GGUF sidecar: implemented and verified** in
+  [`xeno_gguf.py`](xeno_gguf.py): every `BF16` tensor of a GGUF is packed with
+  `xenocodec` (XNS1 tANS-11, bit-exact) and every other tensor is kept raw,
+  together with the GGUF prefix (metadata + tensor table) verbatim. Unpacking
+  rebuilds the **exact** original GGUF byte for byte and checks the whole-file
+  `sha256`. Measured on the Qwen2.5-0.5B-Instruct BF16 GGUF (994,156,608 B):
+  sidecar **662,913,024 B (66.68%)**, rebuilt file sha256-identical
+  (`fde39737...`) - so llama.cpp's output and perplexity cannot change.
 - **llama.cpp patch: not applied.** llama.cpp is not vendored here, so the type
   is not registered in `ggml`; the header mirrors the ggml contract (block size,
   type size, dequantize, vec_dot) so it can be dropped into a type table.
@@ -72,14 +80,31 @@ High weight cosine is misleading: the per-weight **relative** error is ~2-3%
 formats, as designed, are not usable for inference - a quality result that only
 the end-to-end test could show.
 
+## Lossless GGUF sidecar
+
+`xeno_gguf.py` is the integration that works today: ggml types need a fixed
+`type_size` per block while XENO is a variable-rate codec, so instead of a new
+runtime type the GGUF's tensor data is XENO-packed and restored exactly on load.
+
+```bash
+python xeno_gguf.py pack   model.gguf model.xenosidecar
+python xeno_gguf.py unpack model.xenosidecar rebuilt.gguf   # sha256-verified
+```
+
+Measured (Qwen2.5-0.5B-Instruct BF16 GGUF): 994,156,608 B -> 662,913,024 B
+sidecar (66.68%; BF16 payload 66.40%), rebuilt GGUF bit-identical.
+
 ## Honest limits
 
-- The format is **lossy**: it approximates weights, it is not a lossless codec.
+- The **Q6/Q8 formats** are lossy: they approximate weights, they are not a
+  lossless codec. The **sidecar is lossless** (bit-exact rebuild verified).
 - No llama.cpp patch exists: nothing here changes a real model's runtime. The
   perplexity above is measured by swapping dequantized weights in PyTorch, not
   by running llama.cpp, and there is no VRAM comparison against `Q6_K` / `Q8_0`.
 - The measured perplexity (15-22x) says these Q6/Q8 designs are not yet usable
   for inference; the lossiness needs to drop before any integration.
+- The sidecar decompresses on load: it saves disk/transfer bytes, it does not
+  compute in the compressed domain, and its ratio is measured on one model only.
 - The dot products take F32 activations. Quantizing activations to XENO Q8 would
   need the LUT to cover the activation exponents, which is a design question the
   reference does not settle.
