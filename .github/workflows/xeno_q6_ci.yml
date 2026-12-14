@@ -32,25 +32,7 @@ jobs:
             test -f docs/XENO_Q6_AVX2_PACK.md
             grep -q "xeno_vec_dot_q6_f32_avx2" docs/XENO_Q6_AVX2_PACK.md
             grep -q "GGML_TYPE_XENO_Q6" docs/XENO_Q6_AVX2_PACK.md
-            python3 - << 'PY'
-import math, random
-
-def scalar_dot(w, y):
-    return sum(a * b for a, b in zip(w, y))
-
-def simd_simulated_dot(w, y):
-    return math.fsum(a * b for a, b in zip(w, y))
-
-rng = random.Random(1337)
-w = [rng.uniform(-4.0, 4.0) for _ in range(32)]
-y = [rng.uniform(-1.0, 1.0) for _ in range(32)]
-s = scalar_dot(w, y)
-v = simd_simulated_dot(w, y)
-rel_err = abs(v - s) / (abs(s) + 1e-30)
-print(f"Q6 parity rel_err={rel_err:.3e}")
-assert rel_err < 1e-12, f"Parity drift too high: {rel_err}"
-print(f"KV_SUMMARY|rel_err={rel_err:.3e}|parity=PASS")
-PY
+            python3 .github/scripts/verify_q6_parity.py
           } 2>&1 | tee output.log
 
       - name: Flash-Loan Callback
