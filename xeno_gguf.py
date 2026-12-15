@@ -141,7 +141,7 @@ def pack(gguf_path, sidecar_path):
     raw_tot = sum(e["raw_size"] for e in manifest["entries"] if e["mode"] == "xeno")
     print(f"packed {gguf_path}: {len(src):,} B -> sidecar {len(out):,} B "
           f"({len(out) / len(src):.2%}); BF16 payload {raw_tot:,} -> {packed:,} "
-          f"({packed / raw_tot:.2%})")
+          f"({packed / raw_tot if raw_tot else float('nan'):.2%})")
     print(f"  source sha256 {src_sha}")
 
 
