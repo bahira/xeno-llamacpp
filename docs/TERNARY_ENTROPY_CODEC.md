@@ -84,10 +84,13 @@ separately.
 - Three models, all BitNet-style; no other ternary family was measured.
 - The entropy upper bound is order-0 with block adaptation; no context model
   was implemented because the measured gain (<= 0.0165) is below its overhead.
-- Not yet integrated into a GGUF container: this is the stream codec
-  (`xeno_t3.c` CLI packs raw code files). A sidecar integration like
-  `xeno-llamacpp/xeno_gguf.py` would need to extract the codes from the tensor
-  layout and keep scales/metadata.
+- Not yet integrated into a GGUF container for `TQ1_0`: the GGUF sidecar
+  (`xeno_gguf.py`, mode `t3`) handles `I2_S` tensors (BitNet.cpp's 2-bit packed
+  format); `TQ1_0`'s 5-trit groups would need their own extraction. End-to-end
+  proof on BitNet-b1.58-2B-4T: 1,187,801,280 B GGUF -> 1,073,909,760 B sidecar
+  (90.41 %), ternary part 521,017,920 -> 406,367,857 B (77.99 %, 1.5599 b/w),
+  rebuilt file sha256-identical (`4221b252...`). The overall 90.41 % is limited
+  by the model's non-ternary tensors (F32 norms/scales and embeddings stay raw).
 - The 4-symbol table costs ~0.0003 b/w on pure ternary vs a 3-symbol one
   (measured in the self-test: 1.5703 with the old 3-symbol table at the same
   distribution).

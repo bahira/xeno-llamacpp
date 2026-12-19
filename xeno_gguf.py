@@ -1,9 +1,14 @@
 """XENO sidecar for GGUF: lossless XENO compression of a GGUF's tensor data.
 
 Packs every BF16 tensor of a GGUF with `xenocodec.pack_bf16_storage` (bit-exact,
-XNS1 tANS-11) and keeps every other tensor raw, together with the GGUF prefix
-(metadata + tensor table) verbatim. Unpacking rebuilds the exact original GGUF
-byte for byte; the whole-file sha256 is checked after the rebuild.
+XNS1 tANS-11) and every ternary `I2_S` tensor (2-bit codes) with the XENO-T3
+entropy codec (`xeno_t3.c`, via its CLI), keeping every other tensor raw,
+together with the GGUF prefix (metadata + tensor table) verbatim. Unpacking
+rebuilds the exact original GGUF byte for byte; the whole-file sha256 is checked
+after the rebuild.
+
+The T3 binary is found from `$XENO_T3`, then `xeno_t3` on PATH, then
+`xeno_t3.exe` next to this script.
 
 Why a sidecar and not a ggml type: ggml types need a fixed `type_size` per
 block, while XENO is a variable-rate codec - a fixed-size block would have to be
@@ -17,14 +22,57 @@ Usage:
 """
 import hashlib
 import json
+import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 
+import numpy as np
 import torch
 import xenocodec
 
 GGUF_BF16 = 30
+GGUF_I2_S = 36  # BitNet-style packed ternary (4 two-bit codes per byte)
 MAGIC = b"XENOGG1\n"
+
+
+def t3_exe():
+    p = os.environ.get("XENO_T3")
+    if p:
+        return p
+    p = shutil.which("xeno_t3")
+    if p:
+        return p
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xeno_t3.exe")
+    if os.path.exists(p):
+        return p
+    raise FileNotFoundError("xeno_t3 not found: set $XENO_T3 or build xeno_t3.c")
+
+
+def t3_codec(data, mode):
+    """Pack/unpack a U8 tensor through the XENO-T3 CLI.
+
+    A U8 byte holds 4 two-bit codes; the byte <-> codes mapping is a bijection,
+    so any U8 tensor round-trips (ternary payloads get the 1.56 b/w entropy).
+    """
+    b = np.frombuffer(data, np.uint8)
+    with tempfile.TemporaryDirectory() as d:
+        src, dst = os.path.join(d, "in"), os.path.join(d, "out")
+        if mode == "pack":
+            np.stack([(b >> 0) & 3, (b >> 2) & 3, (b >> 4) & 3, (b >> 6) & 3],
+                     axis=1).reshape(-1).tofile(src)
+        else:
+            open(src, "wb").write(data)
+        r = subprocess.run([t3_exe(), mode, src, dst], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"xeno_t3 {mode} failed: {r.stderr.strip()[-300:]}")
+        out = open(dst, "rb").read()
+    if mode == "unpack":
+        c = np.frombuffer(out, np.uint8).reshape(-1, 4).astype(np.uint16)
+        return (c[:, 0] | (c[:, 1] << 2) | (c[:, 2] << 4) | (c[:, 3] << 6)).astype(np.uint8).tobytes()
+    return out
 
 # GGUF metadata value types: fixed sizes, plus string and array
 _FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
@@ -103,6 +151,11 @@ def pack(gguf_path, sidecar_path):
             t = torch.frombuffer(bytearray(raw), dtype=torch.uint16).view(torch.bfloat16)
             blob = xenocodec.pack_bf16_storage(t.reshape(dims[::-1]))
             mode = "xeno"
+        elif ttype == GGUF_I2_S and raw:
+            blob = t3_codec(raw, "pack")
+            mode = "t3" if len(blob) < len(raw) else "raw"
+            if mode == "raw":
+                blob = raw
         else:
             blob, mode = raw, "raw"
         entries.append({"name": name, "offset": offset, "raw_size": len(raw),
@@ -142,6 +195,11 @@ def pack(gguf_path, sidecar_path):
     print(f"packed {gguf_path}: {len(src):,} B -> sidecar {len(out):,} B "
           f"({len(out) / len(src):.2%}); BF16 payload {raw_tot:,} -> {packed:,} "
           f"({packed / raw_tot if raw_tot else float('nan'):.2%})")
+    t3 = [(e["raw_size"], e["blob_size"]) for e in manifest["entries"] if e["mode"] == "t3"]
+    if t3:
+        r0 = sum(a for a, _ in t3)
+        p0 = sum(b for _, b in t3)
+        print(f"  ternary T3: {len(t3)} tensor(s), {r0:,} B -> {p0:,} B ({p0 / r0:.2%}, {p0 * 8 / (4 * r0):.4f} b/w)")
     print(f"  source sha256 {src_sha}")
 
 
@@ -167,6 +225,8 @@ def unpack(sidecar_path, out_path):
             dims = next(d for n, d, _, _ in m["tensors"] if n == e["name"])
             t = xenocodec.unpack_bf16_storage(blob, tuple(dims[::-1]))  # CRC32 checked inside
             raw = t.view(torch.uint16).numpy().tobytes()
+        elif e["mode"] == "t3":
+            raw = t3_codec(blob, "unpack")
         else:
             raw = blob
         if hashlib.sha256(raw).hexdigest() != e["sha256"]:

@@ -85,6 +85,21 @@ q8: PPL 31.387 -> 466.387  ratio 14.8595x  (169 Linears)
 - Identical to the README table (31.387 / 706.148 / 466.387): the perplexity blow-up is reproduced exactly, so the README's "not usable for inference" verdict stands.
 - The tensor count differs from the README's description only in wording: 169 `nn.Linear` modules are quantized.
 
+## 5. XENO-T3 in the GGUF sidecar (2026-12-19, MinGW GCC 15.2.0)
+
+`xeno_gguf.py pack` / `unpack` on BitNet-b1.58-2B-4T (`I2_S` tensors through the T3 CLI, `xeno_t3.exe` built from `xeno_t3.c`):
+
+```
+packed ...ggml-model-i2_s.gguf: 1,187,801,280 B -> sidecar 1,073,909,760 B (90.41%); BF16 payload 0 -> 0 (nan%)
+  ternary T3: 210 tensor(s), 521,017,920 B -> 406,367,857 B (77.99%, 1.5599 b/w)
+  source sha256 4221b252fdd5fd25e15847adfeb5ee88886506ba50b8a34548374492884c2162
+unpacked ...bitnet.xenosidecar -> ...bitnet.rebuilt.gguf: 1,187,801,280 B, sha256 verified (4221b252fdd5fd25...)
+```
+
+- The rebuilt GGUF is sha256-identical to the source (`4221B252...C2162`), so this is lossless end to end.
+- 1.5599 b/w matches the whole-model measurement of section 4's sibling doc (`docs/TERNARY_ENTROPY_CODEC.md`).
+- The 90.41 % total is limited by the non-ternary tensors (F32 norms/scales and embeddings stay raw); the ternary payload itself is 77.99 %.
+
 ## Not verified here
 
 - **ASAN/UBSAN in local**: impossible with MinGW - `gcc -fsanitize=address,undefined` fails at link with `cannot find -lasan` and `cannot find -lubsan`. Wired in CI (`.github/workflows/ci.yml`).
