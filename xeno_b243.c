@@ -106,6 +106,62 @@ float xeno_b243_dot_avx2(const uint8_t *in, const float *act, size_t n) {
 #endif
 }
 
+/* AVX2 dot of 2 rows against the same activation: the 160-float act slice is
+ * loaded once for both rows instead of twice - the act traffic is what a
+ * single-row dot pays most. Exactness: each row's result equals its own dot
+ * up to FMA summation order (asserted against the scalar reference). */
+void xeno_b243_gemv2(const uint8_t *in, const float *act, size_t n, float out[2]) {
+#if defined(__AVX2__)
+    const size_t stride = n / 5; /* one packed row */
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    for (size_t g = 0; g < n; g += B243_GROUP) {
+        const size_t go = (g / B243_GROUP) * 32;
+        const __m256i ra = _mm256_loadu_si256((const __m256i *)(in + go));
+        const __m256i rb = _mm256_loadu_si256((const __m256i *)(in + stride + go));
+        const __m256i alo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(ra));
+        const __m256i ahi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(ra, 1));
+        const __m256i blo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(rb));
+        const __m256i bhi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(rb, 1));
+        for (uint32_t nd = 0; nd < 5; nd++) {
+            const float *a = act + g + nd * 32;
+            const __m256 v0 = _mm256_loadu_ps(a + 0), v1 = _mm256_loadu_ps(a + 8);
+            const __m256 v2 = _mm256_loadu_ps(a + 16), v3 = _mm256_loadu_ps(a + 24);
+            __m256i d;
+#define B243_FMA2(acc0, acc1, dv) do { \
+            d = (dv); \
+            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(d))), v0, acc0); \
+            acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(d, 1))), v1, acc1); \
+        } while (0)
+#define B243_FMA2H(acc0, acc1, dv) do { \
+            d = (dv); \
+            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(d))), v2, acc0); \
+            acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(d, 1))), v3, acc1); \
+        } while (0)
+            B243_FMA2(a0, a1, b243_val(alo, nd));
+            B243_FMA2H(a0, a1, b243_val(ahi, nd));
+            B243_FMA2(b0, b1, b243_val(blo, nd));
+            B243_FMA2H(b0, b1, b243_val(bhi, nd));
+#undef B243_FMA2
+#undef B243_FMA2H
+        }
+    }
+    a0 = _mm256_add_ps(a0, a1);
+    b0 = _mm256_add_ps(b0, b1);
+    __m128 sa = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+    sa = _mm_add_ps(sa, _mm_movehl_ps(sa, sa));
+    sa = _mm_add_ss(sa, _mm_shuffle_ps(sa, sa, 1));
+    __m128 sb = _mm_add_ps(_mm256_castps256_ps128(b0), _mm256_extractf128_ps(b0, 1));
+    sb = _mm_add_ps(sb, _mm_movehl_ps(sb, sb));
+    sb = _mm_add_ss(sb, _mm_shuffle_ps(sb, sb, 1));
+    out[0] = _mm_cvtss_f32(sa);
+    out[1] = _mm_cvtss_f32(sb);
+#else
+    out[0] = xeno_b243_dot(in, act, n);
+    out[1] = xeno_b243_dot(in + n / 5, act, n);
+#endif
+}
+
 /* ------------------------------- self-test ------------------------------- */
 
 static uint32_t rng = 12345u;
@@ -150,6 +206,20 @@ static int selftest(void) {
     double rel = fabs((double)avx - ref) / (fabs(ref) + 1e-30);
     printf("dot scalar %.6f | avx2 %.6f | rel %.3e %s\n", ref, avx, rel, rel < 1e-5 ? "OK" : "FAIL");
     if (!(rel < 1e-5)) fails++;
+    /* 2-row GEMV against the same activation */
+    {
+        uint8_t *pk2 = malloc(2 * n / 5 + 64);
+        memcpy(pk2, pk, n / 5);
+        memcpy(pk2 + n / 5, pk, n / 5); /* the same row twice: both outputs must match */
+        float o2[2];
+        xeno_b243_gemv2(pk2, act, n, o2);
+        double r0 = fabs((double)o2[0] - ref) / (fabs(ref) + 1e-30);
+        double r1 = fabs((double)o2[1] - ref) / (fabs(ref) + 1e-30);
+        printf("gemv2 %.6f / %.6f | rel %.3e / %.3e %s\n", o2[0], o2[1], r0, r1,
+               (r0 < 1e-5 && r1 < 1e-5) ? "OK" : "FAIL");
+        if (!(r0 < 1e-5 && r1 < 1e-5)) fails++;
+        free(pk2);
+    }
     /* dense reference from the raw trits, to prove the dot is the real product */
     double dense = 0;
     for (size_t i = 0; i < n; i++) dense += ((double)t[i] - 1.0) * act[i];
@@ -173,8 +243,11 @@ static int bench(void) {
         act[i] = (float)((int)(next_u32() % 2001) - 1000) / 1000.0f;
     }
     size_t len = xeno_b243_pack(t, n, pk);
-    double best_s = 1e9, best_a = 1e9;
-    float rs = 0, ra = 0;
+    uint8_t *pk2 = malloc(2 * n / 5 + 64);
+    memcpy(pk2, pk, n / 5);
+    memcpy(pk2 + n / 5, pk, n / 5);
+    double best_s = 1e9, best_a = 1e9, best_g = 1e9;
+    float rs = 0, ra = 0, ro[2] = {0, 0};
     for (int r = 0; r < 3; r++) {
         double t0 = now_cpu();
         rs = xeno_b243_dot(pk, act, n);
@@ -184,11 +257,18 @@ static int bench(void) {
         ra = xeno_b243_dot_avx2(pk, act, n);
         double ta = now_cpu() - t0;
         if (ta < best_a) best_a = ta;
+        t0 = now_cpu();
+        xeno_b243_gemv2(pk2, act, n, ro);
+        double tg = now_cpu() - t0;
+        if (tg < best_g) best_g = tg;
     }
     printf("bench n=%zuM weights, B243 %.4f b/w (%zu B), min of 3:\n", n >> 20, (double)len * 8 / (double)n, len);
     printf("  dot scalar  %6.3f s  %7.1f Mw/s\n", best_s, n / best_s / 1e6);
     printf("  dot avx2    %6.3f s  %7.1f Mw/s  (%.2fx scalar)  results %.4f / %.4f\n",
            best_a, n / best_a / 1e6, best_s / best_a, rs, ra);
+    printf("  gemv2 avx2  %6.3f s  %7.1f Mw/s  (%.2fx the 1-row dot, 2 rows share the act loads)  results %.4f / %.4f\n",
+           best_g, 2.0 * n / best_g / 1e6, best_a / (best_g / 2), ro[0], ro[1]);
+    free(pk2);
     free(t); free(pk); free(act);
     return 0;
 }
