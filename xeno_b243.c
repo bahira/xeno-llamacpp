@@ -434,7 +434,7 @@ static int bench(void) {
     uint8_t *pk2 = malloc(4 * n / 5 + 64);
     for (int r = 0; r < 4; r++) memcpy(pk2 + (size_t)r * n / 5, pk, n / 5);
     double best_s = 1e9, best_a = 1e9, best_g = 1e9, best_g4 = 1e9, best_q = 1e9, best_q2 = 1e9;
-    float rs = 0, ra = 0, ro[2] = {0, 0}, ro4[4] = {0, 0, 0, 0}, rq = 0;
+    float rs = 0, ra = 0, ro[2] = {0, 0}, ro4[4] = {0, 0, 0, 0}, rq = 0, rq2[2] = {0, 0};
     int8_t *q8 = malloc(n);
     float *d8 = malloc((n / 256) * sizeof(float));
     xeno_b243_quant_act(act, n, q8, d8);
@@ -460,7 +460,7 @@ static int bench(void) {
         double tq = now_cpu() - t0;
         if (tq < best_q) best_q = tq;
         t0 = now_cpu();
-        xeno_b243_gemv2q8(pk2, q8, d8, n, ro);
+        xeno_b243_gemv2q8(pk2, q8, d8, n, rq2);
         double tq2 = now_cpu() - t0;
         if (tq2 < best_q2) best_q2 = tq2;
     }
@@ -475,7 +475,7 @@ static int bench(void) {
     printf("  dotq8 avx2  %6.3f s  %7.1f Mw/s  (%.2fx the f32 dot)  result %.4f\n",
            best_q, n / best_q / 1e6, best_a / best_q, rq);
     printf("  gemv2q8     %6.3f s  %7.1f Mw/s  (%.2fx the f32 dot, int8 + 2 rows)  results %.4f / %.4f\n",
-           best_q2, 2.0 * n / best_q2 / 1e6, best_a / (best_q2 / 2), ro[0], ro[1]);
+           best_q2, 2.0 * n / best_q2 / 1e6, best_a / (best_q2 / 2), rq2[0], rq2[1]);
     free(q8); free(d8);
     free(pk2);
     free(t); free(pk); free(act);
