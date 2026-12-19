@@ -8,7 +8,7 @@ name: bench
 on:
   push:
     branches: [main]
-    paths: ['xeno_t3.c', '.github/workflows/bench.yml']
+    paths: ['xeno_t3.c', 'xeno_b243.c', '.github/workflows/bench.yml']
   workflow_dispatch:
     inputs:
       commit:
