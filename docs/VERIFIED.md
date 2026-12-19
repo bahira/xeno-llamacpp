@@ -106,6 +106,20 @@ unpacked ...bitnet.xenosidecar -> ...bitnet.rebuilt.gguf: 1,187,801,280 B, sha25
 - `xeno_t3_index` / `xeno_t3_decode_block` (in `xeno_t3.c`) give random access to any 64 Ki-symbol block without materialising the stream. The self-test (`./xeno_t3`) decodes every block in scrambled order and compares each with the full decode - `SELF-TEST PASS` with MinGW GCC 15.2.0.
 - `xeno_gguf.py unpack` is now streaming: the sidecar is read entry by entry and the GGUF written at each entry's offset, then hashed in 16 MiB chunks. Same BitNet-2B roundtrip as section 5 (v2 codec), sha256 identical (`4221B252...C2162`) with `tracemalloc peak: 665.4 MB (sidecar 1074.6 MB)` - the peak is one tensor plus codec temporaries, not the file size.
 
+## 7. XENO-T3 hooked into llama.cpp (CI run 50542006290, runner)
+
+`t3-llamacpp.yml`: upstream llama.cpp at `1579b02` + `xeno_t3_ggml.patch`, Qwen2.5-0.5B-Instruct fp16 quantized to TQ1_0, 4 threads:
+
+| | stock | XENO_T3=1 |
+|---|---:|---:|
+| PPL (same 128-token context) | 6833.2130 ± 902.57 | 6920.8721 ± 912.70 |
+| pp16 (t/s) | 316.63 ± 0.00 | 11.43 ± 0.00 |
+| tg8 (t/s) | 63.22 ± 0.00 | 9.65 ± 0.00 |
+
+- The hook engaged (142-264 `mul_mat` calls through T3) and the RAM report was `[XENO-T3] Packed 24 TQ1_0 tensors: 21.04 MiB -> 10.33 MiB (49.10%)` - better than the 1.5627 b/w average because this small quantized model's ternary distribution is very skewed (many zero weights); the hook stores the scales as f32 (fp16 would save more).
+- PPL differs by 1.3 %: the hook sums the dot in a different order than the stock AVX2 kernel - same model, different float rounding, not bit-exact.
+- Speed verdict: T3 in llama.cpp is 0.036x (pp16) / 0.153x (tg8) of stock - T3 is a storage/transfer format, not an inference one, until the decoder is vectorised.
+
 ## Not verified here
 
 - **ASAN/UBSAN in local**: impossible with MinGW - `gcc -fsanitize=address,undefined` fails at link with `cannot find -lasan` and `cannot find -lubsan`. Wired in CI (`.github/workflows/ci.yml`).
