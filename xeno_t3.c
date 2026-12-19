@@ -91,14 +91,20 @@ static void t3_lut(const uint16_t freq[T3_NS], const uint32_t cum[T3_NS], uint32
             lut[cum[s] + i] = s | ((uint32_t)freq[s] << 2) | (cum[s] << 14);
 }
 
-/* one symbol of lane l: state update + byte refill. The LUT entry holds
- * sym | freq << 2 | cum << 14, so no second dependent load is needed. */
+/* one symbol of lane l: state update + branchless byte refill. The LUT entry
+ * holds sym | freq << 2 | cum << 14, so no second dependent load is needed.
+ * The refill is speculative: the next byte is always loaded (clamped to the
+ * last valid one) and only kept when the state needs it - no mispredictions. */
 #define T3_DEC(l, at) do { \
     uint32_t slot = x[l] & T3_MASK; \
     uint32_t e = lut[slot]; \
     out[(at)] = (uint8_t)(e & 3u); \
     x[l] = ((e >> 2) & 0xFFFu) * (x[l] >> T3_K) + slot - (e >> 14); \
-    if (x[l] < T3_L) x[l] = (x[l] << 8) | *p[l]++; \
+    uint32_t need = x[l] < T3_L; \
+    const uint8_t *q = p[l] < end[l] ? p[l] : end[l] - 1; \
+    uint32_t byte = *q; \
+    x[l] = need ? ((x[l] << 8) | byte) : x[l]; \
+    p[l] += need; \
 } while (0)
 
 /* Decode the block whose header starts at `o`. Returns 0 and the next offset,
@@ -141,7 +147,11 @@ static int t3_decode_at(const uint8_t *in, size_t in_len, size_t o, uint8_t *out
         uint32_t e = lut[slot];
         out[i] = (uint8_t)(e & 3u);
         x[l] = ((e >> 2) & 0xFFFu) * (x[l] >> T3_K) + slot - (e >> 14);
-        if (x[l] < T3_L) x[l] = (x[l] << 8) | *p[l]++;
+        uint32_t need = x[l] < T3_L;
+        const uint8_t *q = p[l] < end[l] ? p[l] : end[l] - 1;
+        uint32_t byte = *q;
+        x[l] = need ? ((x[l] << 8) | byte) : x[l];
+        p[l] += need;
     }
     for (uint32_t l = 0; l < T3_LANES; l++) {
         if (x[l] != T3_L) return -7; /* integrity: every lane starts at L */
@@ -314,7 +324,11 @@ int xeno_t3_gemv(const uint8_t *in, size_t in_len, const t3_index *idx, size_t b
     uint32_t e = lut[slot]; \
     part[l] += val[e & 3u] * act[(at)]; \
     x[l] = ((e >> 2) & 0xFFFu) * (x[l] >> T3_K) + slot - (e >> 14); \
-    if (x[l] < T3_L) x[l] = (x[l] << 8) | *p[l]++; \
+    uint32_t need = x[l] < T3_L; \
+    const uint8_t *q = p[l] < end[l] ? p[l] : end[l] - 1; \
+    uint32_t byte = *q; \
+    x[l] = need ? ((x[l] << 8) | byte) : x[l]; \
+    p[l] += need; \
 } while (0)
     for (; i + T3_LANES <= bn; i += T3_LANES) {
         T3_DEC_DOT(0, i + 0); T3_DEC_DOT(1, i + 1); T3_DEC_DOT(2, i + 2); T3_DEC_DOT(3, i + 3);
