@@ -32,6 +32,24 @@
 #define T3_NS 4u
 #define T3_HDR (4u + T3_NS * 2u + 8u) /* u32 n + NS*u16 freq + u32 state + u32 len */
 
+typedef struct {
+    size_t hdr_off; /* from the stream start */
+    size_t pay_off;
+    uint32_t pay_len;
+    uint32_t n;
+} t3_block_ref;
+
+typedef struct {
+    t3_block_ref *blocks;
+    size_t n_blocks;
+    uint32_t total_n;
+} t3_index;
+
+int xeno_t3_index(const uint8_t *in, size_t in_len, t3_index *idx);
+void xeno_t3_index_free(t3_index *idx);
+int xeno_t3_decode_block(const uint8_t *in, size_t in_len, const t3_index *idx,
+                         size_t block, uint8_t *out);
+
 static void t3_put_u32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
@@ -133,6 +151,86 @@ int xeno_t3_unpack(const uint8_t *in, size_t in_len, uint8_t *trits, size_t n) {
     return (int)o - (int)in_len; /* 0 means the whole input was consumed */
 }
 
+/* --------------------- random access: decode one block -------------------- */
+
+int xeno_t3_index(const uint8_t *in, size_t in_len, t3_index *idx) {
+    idx->blocks = NULL;
+    idx->n_blocks = 0;
+    idx->total_n = 0;
+    if (in_len < 8 || memcmp(in, "XT3\1", 4) != 0) return -1;
+    uint32_t total = t3_get_u32(in + 4);
+    size_t o = 8, cap = 0, seen = 0;
+    while (o < in_len) {
+        if (in_len - o < T3_HDR) { xeno_t3_index_free(idx); return -3; }
+        uint32_t bn = t3_get_u32(in + o);
+        uint32_t sum = 0;
+        for (uint32_t s = 0; s < T3_NS; s++) {
+            uint32_t f = (uint32_t)in[o + 4 + 2 * s] | ((uint32_t)in[o + 5 + 2 * s] << 8);
+            if (f == 0) { xeno_t3_index_free(idx); return -4; }
+            sum += f;
+        }
+        uint32_t x = t3_get_u32(in + o + 4 + T3_NS * 2);
+        uint32_t plen = t3_get_u32(in + o + 8 + T3_NS * 2);
+        if (sum != T3_L || bn == 0 || bn > total - seen || plen > in_len - o - T3_HDR) {
+            xeno_t3_index_free(idx);
+            return -4;
+        }
+        if (x < T3_L || x >= T3_BL) { xeno_t3_index_free(idx); return -5; }
+        if (idx->n_blocks == cap) {
+            cap = cap ? cap * 2 : 64;
+            t3_block_ref *nb = realloc(idx->blocks, cap * sizeof *nb);
+            if (!nb) { xeno_t3_index_free(idx); return -9; }
+            idx->blocks = nb;
+        }
+        idx->blocks[idx->n_blocks].hdr_off = o;
+        idx->blocks[idx->n_blocks].pay_off = o + T3_HDR;
+        idx->blocks[idx->n_blocks].pay_len = plen;
+        idx->blocks[idx->n_blocks].n = bn;
+        idx->n_blocks++;
+        seen += bn;
+        o += T3_HDR + plen;
+    }
+    if (o != in_len || seen != total) { xeno_t3_index_free(idx); return -2; }
+    idx->total_n = total;
+    return 0;
+}
+
+void xeno_t3_index_free(t3_index *idx) {
+    free(idx->blocks);
+    idx->blocks = NULL;
+    idx->n_blocks = 0;
+}
+
+int xeno_t3_decode_block(const uint8_t *in, size_t in_len, const t3_index *idx,
+                         size_t block, uint8_t *out) {
+    if (block >= idx->n_blocks) return -10;
+    const t3_block_ref *r = &idx->blocks[block];
+    if (r->pay_off + r->pay_len > in_len) return -3;
+    const uint8_t *h = in + r->hdr_off;
+    uint32_t freq[T3_NS], cum[T3_NS], sum = 0;
+    for (uint32_t s = 0; s < T3_NS; s++) {
+        freq[s] = (uint32_t)h[4 + 2 * s] | ((uint32_t)h[5 + 2 * s] << 8);
+        cum[s] = sum;
+        sum += freq[s];
+    }
+    uint32_t x = t3_get_u32(h + 4 + T3_NS * 2);
+    if (sum != T3_L || x < T3_L || x >= T3_BL) return -4;
+    const uint8_t *p = in + r->pay_off, *end = p + r->pay_len;
+    for (uint32_t i = 0; i < r->n; i++) {
+        uint32_t slot = x & T3_MASK, s = 0;
+        while (slot >= cum[s] + freq[s]) s++;
+        x = freq[s] * (x >> T3_K) + slot - cum[s];
+        while (x < T3_L) {
+            if (p >= end) return -6;
+            x = (x << 8) | *p++;
+        }
+        out[i] = (uint8_t)s;
+    }
+    if (x != T3_L) return -7;
+    if (p != end) return -8;
+    return 0;
+}
+
 /* ------------------------------- self-test ------------------------------- */
 
 static uint32_t rng = 12345u;
@@ -162,6 +260,26 @@ static int selftest(void) {
             size_t len = xeno_t3_pack(t, n, pk);
             int rc = xeno_t3_unpack(pk, len, rt, n);
             int bad = rc != 0 || memcmp(t, rt, n) != 0;
+            if (!bad && n > T3_BLOCK) { /* random access: every block alone == the full decode */
+                t3_index idx;
+                if (xeno_t3_index(pk, len, &idx) != 0 || idx.total_n != n
+                    || idx.n_blocks != (n + T3_BLOCK - 1) / T3_BLOCK) {
+                    bad = 1;
+                } else {
+                    uint8_t *buf = malloc(T3_BLOCK);
+                    /* walk the blocks in a scrambled order to prove true random access */
+                    for (size_t k = 0; k < idx.n_blocks && !bad; k++) {
+                        size_t blk = (k * 7 + 3) % idx.n_blocks;
+                        size_t off = 0;
+                        for (size_t j = 0; j < blk; j++) off += idx.blocks[j].n;
+                        bad = xeno_t3_decode_block(pk, len, &idx, blk, buf) != 0
+                              || memcmp(buf, t + off, idx.blocks[blk].n) != 0;
+                    }
+                    free(buf);
+                }
+                xeno_t3_index_free(&idx);
+                if (bad) printf("FAIL block-access dist=%zu n=%zu\n", di, n);
+            }
             if (!bad && n >= T3_BLOCK) { /* corruption must be rejected */
                 pk[T3_HDR + 8 + 4 + 1] ^= 0x40;
                 bad = xeno_t3_unpack(pk, len, rt, n) == 0;

@@ -211,33 +211,50 @@ def _tensor_nbytes(offset, dims, ttype, g, src):
 
 
 def unpack(sidecar_path, out_path):
-    buf = open(sidecar_path, "rb").read()
-    if buf[:8] != MAGIC:
+    """Rebuild the GGUF with bounded memory: the sidecar is read entry by entry
+    and the output written at each entry's offset, then hashed in chunks - the
+    peak is one tensor, not the whole file."""
+    fh = open(sidecar_path, "rb")
+    if fh.read(8) != MAGIC:
         raise ValueError("not a XENO GGUF sidecar")
-    (jlen,) = struct.unpack("<Q", buf[8:16])
-    m = json.loads(buf[16:16 + jlen])
+    (jlen,) = struct.unpack("<Q", fh.read(8))
+    m = json.loads(fh.read(jlen))
     data_start = (16 + jlen + 4095) // 4096 * 4096
-    out = bytearray(m["source_size"])
     want = m["source_sha256"]
-    for e in m["entries"]:
-        blob = buf[data_start + e["blob_offset"]:data_start + e["blob_offset"] + e["blob_size"]]
-        if e["mode"] == "xeno":
-            dims = next(d for n, d, _, _ in m["tensors"] if n == e["name"])
-            t = xenocodec.unpack_bf16_storage(blob, tuple(dims[::-1]))  # CRC32 checked inside
-            raw = t.view(torch.uint16).numpy().tobytes()
-        elif e["mode"] == "t3":
-            raw = t3_codec(blob, "unpack")
-        else:
-            raw = blob
-        if hashlib.sha256(raw).hexdigest() != e["sha256"]:
-            raise ValueError(f"sha256 mismatch for {e['name']}")
-        at = 0 if e["name"] == "__prefix__" else m["data_start"] + e["offset"]
-        out[at:at + len(raw)] = raw
-    got = hashlib.sha256(out).hexdigest()
+    out = open(out_path, "wb")
+    out.truncate(m["source_size"])
+    try:
+        for e in m["entries"]:
+            fh.seek(data_start + e["blob_offset"])
+            blob = fh.read(e["blob_size"])
+            if e["mode"] == "xeno":
+                dims = next(d for n, d, _, _ in m["tensors"] if n == e["name"])
+                t = xenocodec.unpack_bf16_storage(blob, tuple(dims[::-1]))  # CRC32 checked inside
+                raw = t.view(torch.uint16).numpy().tobytes()
+            elif e["mode"] == "t3":
+                raw = t3_codec(blob, "unpack")
+            else:
+                raw = blob
+            if hashlib.sha256(raw).hexdigest() != e["sha256"]:
+                raise ValueError(f"sha256 mismatch for {e['name']}")
+            at = 0 if e["name"] == "__prefix__" else m["data_start"] + e["offset"]
+            out.seek(at)
+            out.write(raw)
+        out.close()
+    except BaseException:
+        out.close()
+        fh.close()
+        os.remove(out_path)  # never leave a half-written GGUF behind
+        raise
+    fh.close()
+    h = hashlib.sha256()
+    with open(out_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    got = h.hexdigest()
     if got != want:
         raise ValueError(f"rebuilt GGUF sha256 {got} != source {want}")
-    open(out_path, "wb").write(out)
-    print(f"unpacked {sidecar_path} -> {out_path}: {len(out):,} B, sha256 verified ({got[:16]}...)")
+    print(f"unpacked {sidecar_path} -> {out_path}: {m['source_size']:,} B, sha256 verified ({got[:16]}...)")
 
 
 if __name__ == "__main__":

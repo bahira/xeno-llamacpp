@@ -56,6 +56,15 @@ The decoder re-checks `sum(freq) == 2048`, the state range, `x == L` after the
 last symbol (the encoder starts at `L`) and that the payload is fully consumed -
 corruption is rejected instead of silently decoded.
 
+Random access: `xeno_t3_index` parses the block table once (24 B per 64 Ki-symbol
+block) and `xeno_t3_decode_block` decodes any single block on demand into a
+caller buffer - no full-stream materialisation. The self-test proves it by
+decoding every block of every multi-block vector in a scrambled order and
+comparing each with the full decode. The GGUF sidecar's unpack uses the same
+principle at the file level: it reads the sidecar entry by entry and hashes in
+chunks, so its peak is one tensor, not the whole file (measured on BitNet-2B:
+665.4 MB peak for a 1073.9 MB sidecar).
+
 ## Results
 
 Whole-model measurement over every packed ternary tensor of the local GGUFs

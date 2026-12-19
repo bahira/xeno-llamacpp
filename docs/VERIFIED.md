@@ -100,6 +100,11 @@ unpacked ...bitnet.xenosidecar -> ...bitnet.rebuilt.gguf: 1,187,801,280 B, sha25
 - 1.5599 b/w matches the whole-model measurement of section 4's sibling doc (`docs/TERNARY_ENTROPY_CODEC.md`).
 - The 90.41 % total is limited by the non-ternary tensors (F32 norms/scales and embeddings stay raw); the ternary payload itself is 77.99 %.
 
+## 6. In-place block decode + streaming sidecar unpack (2026-12-19)
+
+- `xeno_t3_index` / `xeno_t3_decode_block` (in `xeno_t3.c`) give random access to any 64 Ki-symbol block without materialising the stream. The self-test (`./xeno_t3`) decodes every block in scrambled order and compares each with the full decode - `SELF-TEST PASS` with MinGW GCC 15.2.0.
+- `xeno_gguf.py unpack` is now streaming: the sidecar is read entry by entry and the GGUF written at each entry's offset, then hashed in 16 MiB chunks. Same BitNet-2B roundtrip as section 5, sha256 identical (`4221B252...C2162`) with `tracemalloc peak: 665.4 MB (sidecar 1073.9 MB)` - the peak is one tensor plus codec temporaries, not the file size.
+
 ## Not verified here
 
 - **ASAN/UBSAN in local**: impossible with MinGW - `gcc -fsanitize=address,undefined` fails at link with `cannot find -lasan` and `cannot find -lubsan`. Wired in CI (`.github/workflows/ci.yml`).
