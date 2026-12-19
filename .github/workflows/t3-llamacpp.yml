@@ -67,7 +67,7 @@ jobs:
         run: |
           XENO_T3=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/ppl-xeno-t3.log" | tail -5
-      - name: Tokens/s without XENO-T3 (bounded: short pp/tg, 1 repeat)
+      - name: 'Tokens/s without XENO-T3 (bounded: short pp/tg, 1 repeat)'
         run: |
           /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -p 16 -n 8 -r 1 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-stock.log"
