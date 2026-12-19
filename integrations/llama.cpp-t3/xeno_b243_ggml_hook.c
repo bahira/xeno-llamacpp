@@ -133,7 +133,7 @@ static float xeno_b243_row_dot(const xeno_b243_entry_t *e, size_t r,
     float acc = 0;
     for (uint32_t p = 0; p < nplanes; p++) {
         if (p && p % 8u == 0) {
-            acc += (float)run * sc[p / 8u - 1u];
+            acc += (float)run * sc[p / 8u - 1u] * d8[p / 8u - 1u]; /* weight AND act scales */
             run = 0;
         }
         const uint32_t g = p / 5u, nd = p % 5u;
@@ -147,7 +147,7 @@ static float xeno_b243_row_dot(const xeno_b243_entry_t *e, size_t r,
                                           _mm256_madd_epi16(b243_val(hi, nd), qh));
         run += b243_hsum_i32(s);
     }
-    acc += (float)run * sc[e->cols / 256u - 1u];
+    acc += (float)run * sc[e->cols / 256u - 1u] * d8[e->cols / 256u - 1u];
     return acc;
 }
 
@@ -176,11 +176,26 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
     int8_t *q8 = (int8_t *)malloc(cols);
     float *d8 = (float *)malloc((cols / 256u) * sizeof(float));
     if (!q8 || !d8) { free(q8); free(d8); return 0; }
+    static int debug = -1;
+    if (debug < 0) { const char *ev = getenv("XENO_B243_DEBUG"); debug = (ev && ev[0] == '1'); }
+    if (debug) fprintf(stderr, "[B243-DEBUG] mul_mat rows=%zu cols=%zu batch=%zu ith=%zu/%zu\n",
+                       rows, cols, batch, ith, nth);
     for (size_t it = 0; it < batch; it++) {
         const float *act = (const float *)((const char *)src1->data + it * src1->nb[1]);
         float *out = (float *)((char *)dst->data + it * dst->nb[1]);
         xeno_b243_quant_act(act, cols, q8, d8);
-        for (size_t r = r0; r < r1; r++) out[r] = xeno_b243_row_dot(e, r, q8, d8);
+        for (size_t r = r0; r < r1; r++) {
+            out[r] = xeno_b243_row_dot(e, r, q8, d8);
+            if (debug && it == 0 && r == r0) { /* naive: full decode + scaled dense dot */
+                uint8_t *trits = (uint8_t *)malloc((e->row_bytes / 32) * B243_GROUP);
+                float naive = 0;
+                xeno_b243_unpack(e->stream + r * e->row_bytes, (e->row_bytes / 32) * B243_GROUP, trits);
+                for (size_t i = 0; i < cols; i++)
+                    naive += ((float)trits[i] - 1.0f) * e->scales[r * (cols / 256) + i / 256] * act[i];
+                fprintf(stderr, "[B243-DEBUG] row %zu fast %.6f naive %.6f\n", r, out[r], naive);
+                free(trits);
+            }
+        }
     }
     free(q8);
     free(d8);
