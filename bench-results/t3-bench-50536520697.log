@@ -1,0 +1,27 @@
+== repeat 1
+bench n=256M symbols (67 MB of i2_s), T3 1.5729 b/w, 4 lanes, min of 3:
+  pack         0.972 s    276.3 Msym/s    69.1 MB/s i2_s
+  unpack       0.510 s    526.5 Msym/s   131.6 MB/s i2_s
+  decode/blk   0.508 s    528.8 Msym/s   132.2 MB/s i2_s  (random access, one 64Ki block at a time)
+  T3 stream read at decode: 104.0 MB/s
+  raw read     0.003 s  20281.5 MB/s i2_s  (baseline, no decode): T3 decode costs 153.4x a raw read
+  (checksum 189 - the baseline copy is not optimised away)
+
+== repeat 2
+bench n=256M symbols (67 MB of i2_s), T3 1.5729 b/w, 4 lanes, min of 3:
+  pack         0.971 s    276.5 Msym/s    69.1 MB/s i2_s
+  unpack       0.510 s    526.1 Msym/s   131.5 MB/s i2_s
+  decode/blk   0.509 s    527.4 Msym/s   131.8 MB/s i2_s  (random access, one 64Ki block at a time)
+  T3 stream read at decode: 103.7 MB/s
+  raw read     0.003 s  20066.3 MB/s i2_s  (baseline, no decode): T3 decode costs 152.2x a raw read
+  (checksum 189 - the baseline copy is not optimised away)
+
+== repeat 3
+bench n=256M symbols (67 MB of i2_s), T3 1.5729 b/w, 4 lanes, min of 3:
+  pack         0.971 s    276.4 Msym/s    69.1 MB/s i2_s
+  unpack       0.510 s    526.5 Msym/s   131.6 MB/s i2_s
+  decode/blk   0.507 s    529.0 Msym/s   132.3 MB/s i2_s  (random access, one 64Ki block at a time)
+  T3 stream read at decode: 104.0 MB/s
+  raw read     0.003 s  19349.9 MB/s i2_s  (baseline, no decode): T3 decode costs 146.3x a raw read
+  (checksum 189 - the baseline copy is not optimised away)
+
