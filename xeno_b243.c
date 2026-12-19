@@ -324,6 +324,8 @@ void xeno_b243_gemv2q8(const uint8_t *in, const int8_t *q8, const float *d8, siz
 
 /* ------------------------------- self-test ------------------------------- */
 
+#ifndef XENO_B243_NO_MAIN
+
 static uint32_t rng = 12345u;
 static uint32_t next_u32(void) {
     rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
@@ -488,3 +490,4 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: %s [bench]\n", argv[0]);
     return 2;
 }
+#endif /* XENO_B243_NO_MAIN */

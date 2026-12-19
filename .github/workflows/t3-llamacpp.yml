@@ -38,10 +38,10 @@ jobs:
           git fetch --depth 1 origin $LLAMACPP_REV
           git checkout FETCH_HEAD
           git rev-parse --short HEAD
-      - name: Apply the XENO-T3 hook
+      - name: Apply the XENO hooks (T3 + B243)
         run: |
-          cp xeno_t3.c /tmp/llama.cpp/ggml/src/ggml-cpu/
-          cp integrations/llama.cpp-t3/xeno_t3_ggml_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
+          cp xeno_t3.c xeno_b243.c /tmp/llama.cpp/ggml/src/ggml-cpu/
+          cp integrations/llama.cpp-t3/xeno_t3_ggml_hook.c integrations/llama.cpp-t3/xeno_b243_ggml_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
           cd /tmp/llama.cpp
           git apply "$GITHUB_WORKSPACE/integrations/llama.cpp-t3/xeno_t3_ggml.patch"
       - name: Build (llama-cli, llama-perplexity, llama-quantize, llama-bench)
@@ -75,14 +75,22 @@ jobs:
         run: |
           XENO_T3=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -p 16 -n 8 -r 1 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-t3.log"
+      - name: Perplexity with XENO-B243
+        run: |
+          XENO_B243=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/ppl-xeno-b243.log" | tail -5
+      - name: Tokens/s with XENO-B243
+        run: |
+          XENO_B243=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -p 16 -n 8 -r 1 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-b243.log"
       - name: Summary (the comparable lines)
         run: |
           {
             echo '## T3 in llama.cpp - runner output'
             echo '```'
-            grep -hE '^\[1\]|Final estimate|\[XENO-T3\]' t3-results/ppl-stock.log t3-results/ppl-xeno-t3.log
+            grep -hE '^\[1\]|Final estimate|\[XENO-T3\]|\[XENO-B243\]' t3-results/ppl-stock.log t3-results/ppl-xeno-t3.log t3-results/ppl-xeno-b243.log
             echo '--- llama-bench (pp16 / tg8, 1 repeat) ---'
-            cat t3-results/bench-stock.log t3-results/bench-xeno-t3.log
+            cat t3-results/bench-stock.log t3-results/bench-xeno-t3.log t3-results/bench-xeno-b243.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload logs

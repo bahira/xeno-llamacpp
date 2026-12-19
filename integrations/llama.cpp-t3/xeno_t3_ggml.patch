@@ -1,16 +1,17 @@
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 56943f0..b01167f 100644
+index 56943f0..472ef64 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -1338,6 +1338,7 @@ static void ggml_compute_forward_mul_mat_scale(
+@@ -1338,6 +1338,8 @@ static void ggml_compute_forward_mul_mat_scale(
      }
  }
  
 +int xeno_t3_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++int xeno_b243_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_mul_mat(
          const struct ggml_compute_params * params,
                struct ggml_tensor * dst) {
-@@ -1345,6 +1346,13 @@ void ggml_compute_forward_mul_mat(
+@@ -1345,6 +1347,19 @@ void ggml_compute_forward_mul_mat(
      const struct ggml_tensor * src0 = dst->src[0];
      const struct ggml_tensor * src1 = dst->src[1];
  
@@ -20,19 +21,26 @@ index 56943f0..b01167f 100644
 +            return;
 +        }
 +    }
++    // XENO-B243: serve TQ1_0 weights from a fixed-rate SIMD stream (XENO_B243=1)
++    if (src0->type == GGML_TYPE_TQ1_0 && getenv("XENO_B243")) {
++        if (xeno_b243_mul_mat(params, dst)) {
++            return;
++        }
++    }
 +
      const int32_t hint = ggml_get_op_params_i32(dst, 1);
      if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
          ggml_compute_forward_fwht(params, dst);
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
-index 172789b..b1aee91 100644
+index 172789b..4de0751 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
 +++ b/ggml/src/ggml-cpu/CMakeLists.txt
-@@ -29,6 +29,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+@@ -29,6 +29,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
      list (APPEND GGML_CPU_SOURCES
          ggml-cpu/ggml-cpu.c
          ggml-cpu/ggml-cpu.cpp
 +        ggml-cpu/xeno_t3_ggml_hook.c
++        ggml-cpu/xeno_b243_ggml_hook.c
          ggml-cpu/repack.cpp
          ggml-cpu/repack.h
          ggml-cpu/hbm.cpp
