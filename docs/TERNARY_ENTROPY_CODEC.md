@@ -119,9 +119,12 @@ two-step, 1.53x** (same run, 3 repeats: 1.53x / 1.53x / 1.53x).
 The honest verdict: the decoder is ~4x faster than v1 but still ~2 orders of
 magnitude slower than a plain read of the same weights. An in-place decoder is
 a **memory and disk** win (0.78x bytes, bounded peak), not a speed win - fused
-decode+dot is 1.53x better than decode-then-dot, but stays decode-bound.
-8 lanes and a vectorised state update were measured/tried: no gain, because
-renormalisation stays scalar per lane.
+decode+dot is 1.23-1.53x better than decode-then-dot, but stays decode-bound.
+Two hypotheses were tested with a paired A/B (both variants in the same runner
+job, `bench.yml`, 3 repeats each): branchless renormalisation is **neutral**
+(483-485 Msym/s either way) and 8 lanes is **worse** (348.0 vs 525.9 Msym/s,
+-34 %). The scalar 4-lane decoder is at its practical limit; the remaining gap
+needs a different format (fixed-rate, SIMD-friendly), not more tuning.
 
 ## Honest limits
 
