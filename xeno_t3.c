@@ -38,7 +38,7 @@
 #define T3_BL (T3_L << T3_RB)
 #define T3_BLOCK (1u << 16)
 #define T3_NS 4u
-#define T3_LANES 4u
+#define T3_LANES 8u
 #define T3_HDR (4u + T3_NS * 2u + 8u * T3_LANES) /* u32 n + NS*u16 freq + LANES*(state+len) */
 
 typedef struct {
@@ -133,7 +133,7 @@ static int t3_decode_at(const uint8_t *in, size_t in_len, size_t o, uint8_t *out
     }
     size_t i = 0;
     for (; i + T3_LANES <= bn; i += T3_LANES) {
-        T3_DEC(0, i + 0); T3_DEC(1, i + 1); T3_DEC(2, i + 2); T3_DEC(3, i + 3);
+        T3_DEC(0, i + 0); T3_DEC(1, i + 1); T3_DEC(2, i + 2); T3_DEC(3, i + 3); T3_DEC(4, i + 4); T3_DEC(5, i + 5); T3_DEC(6, i + 6); T3_DEC(7, i + 7);
     }
     for (; i < bn; i++) {
         size_t l = i & (T3_LANES - 1);
@@ -317,7 +317,7 @@ int xeno_t3_gemv(const uint8_t *in, size_t in_len, const t3_index *idx, size_t b
     if (x[l] < T3_L) x[l] = (x[l] << 8) | *p[l]++; \
 } while (0)
     for (; i + T3_LANES <= bn; i += T3_LANES) {
-        T3_DEC_DOT(0, i + 0); T3_DEC_DOT(1, i + 1); T3_DEC_DOT(2, i + 2); T3_DEC_DOT(3, i + 3);
+        T3_DEC_DOT(0, i + 0); T3_DEC_DOT(1, i + 1); T3_DEC_DOT(2, i + 2); T3_DEC_DOT(3, i + 3); T3_DEC_DOT(4, i + 4); T3_DEC_DOT(5, i + 5); T3_DEC_DOT(6, i + 6); T3_DEC_DOT(7, i + 7);
     }
     for (; i < bn; i++) {
         size_t l = i & (T3_LANES - 1);
