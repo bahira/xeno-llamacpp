@@ -90,20 +90,21 @@ q8: PPL 31.387 -> 466.387  ratio 14.8595x  (169 Linears)
 `xeno_gguf.py pack` / `unpack` on BitNet-b1.58-2B-4T (`I2_S` tensors through the T3 CLI, `xeno_t3.exe` built from `xeno_t3.c`):
 
 ```
-packed ...ggml-model-i2_s.gguf: 1,187,801,280 B -> sidecar 1,073,909,760 B (90.41%); BF16 payload 0 -> 0 (nan%)
-  ternary T3: 210 tensor(s), 521,017,920 B -> 406,367,857 B (77.99%, 1.5599 b/w)
+packed ...ggml-model-i2_s.gguf: 1,187,801,280 B -> sidecar 1,074,601,984 B (90.47%); BF16 payload 0 -> 0 (nan%)
+  ternary T3: 210 tensor(s), 521,017,920 B -> 407,088,224 B (78.13%, 1.5627 b/w)
   source sha256 4221b252fdd5fd25e15847adfeb5ee88886506ba50b8a34548374492884c2162
 unpacked ...bitnet.xenosidecar -> ...bitnet.rebuilt.gguf: 1,187,801,280 B, sha256 verified (4221b252fdd5fd25...)
 ```
 
+- Re-run after the v2 codec (4 interleaved lanes); the v1 run gave 1,073,909,760 B / 77.99 % / 1.5599 b/w.
 - The rebuilt GGUF is sha256-identical to the source (`4221B252...C2162`), so this is lossless end to end.
-- 1.5599 b/w matches the whole-model measurement of section 4's sibling doc (`docs/TERNARY_ENTROPY_CODEC.md`).
-- The 90.41 % total is limited by the non-ternary tensors (F32 norms/scales and embeddings stay raw); the ternary payload itself is 77.99 %.
+- 1.5627 b/w matches the whole-model measurement (`docs/TERNARY_ENTROPY_CODEC.md`).
+- The 90.47 % total is limited by the non-ternary tensors (F32 norms/scales and embeddings stay raw); the ternary payload itself is 78.13 %.
 
 ## 6. In-place block decode + streaming sidecar unpack (2026-12-19)
 
 - `xeno_t3_index` / `xeno_t3_decode_block` (in `xeno_t3.c`) give random access to any 64 Ki-symbol block without materialising the stream. The self-test (`./xeno_t3`) decodes every block in scrambled order and compares each with the full decode - `SELF-TEST PASS` with MinGW GCC 15.2.0.
-- `xeno_gguf.py unpack` is now streaming: the sidecar is read entry by entry and the GGUF written at each entry's offset, then hashed in 16 MiB chunks. Same BitNet-2B roundtrip as section 5, sha256 identical (`4221B252...C2162`) with `tracemalloc peak: 665.4 MB (sidecar 1073.9 MB)` - the peak is one tensor plus codec temporaries, not the file size.
+- `xeno_gguf.py unpack` is now streaming: the sidecar is read entry by entry and the GGUF written at each entry's offset, then hashed in 16 MiB chunks. Same BitNet-2B roundtrip as section 5 (v2 codec), sha256 identical (`4221B252...C2162`) with `tracemalloc peak: 665.4 MB (sidecar 1074.6 MB)` - the peak is one tensor plus codec temporaries, not the file size.
 
 ## Not verified here
 
