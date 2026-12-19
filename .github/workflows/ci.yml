@@ -19,6 +19,7 @@ jobs:
           gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror test_xeno_types.c -o test_xeno_types -lm
           gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror xeno_sidecar.c -o xeno_sidecar -lm
           gcc -O2 -march=native -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3 -lm
+          gcc -O2 -march=native -mavx2 -mfma -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243 -lm
 
       - name: Type tests
         run: ./test_xeno_types
@@ -28,6 +29,9 @@ jobs:
 
       - name: Ternary entropy codec self-test
         run: ./xeno_t3
+
+      - name: Base-243 SIMD self-test
+        run: ./xeno_b243
 
       - name: Ternary entropy codec bench
         run: ./xeno_t3 bench

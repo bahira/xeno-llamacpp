@@ -27,7 +27,9 @@ jobs:
         with:
           fetch-depth: 0   # the commit-back step rebases on origin/main
       - name: Build (strict)
-        run: gcc -O3 -march=native -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3 -lm
+        run: |
+          gcc -O3 -march=native -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3 -lm
+          gcc -O3 -march=native -mavx2 -mfma -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243 -lm
       - name: Self-test
         run: |
           mkdir -p bench-results
@@ -39,6 +41,8 @@ jobs:
             ./xeno_t3 bench
             echo
           done | tee "bench-results/t3-bench-${GITHUB_RUN_ID}.log"
+          echo "== base-243 SIMD (fixed rate, 1.6 b/w)" | tee "bench-results/b243-bench-${GITHUB_RUN_ID}.log"
+          ./xeno_b243 bench | tee -a "bench-results/b243-bench-${GITHUB_RUN_ID}.log"
       - name: A/B against the previous codec revision (paired, same runner)
         run: |
           prev=$(git rev-parse HEAD~1 2>/dev/null || true)
