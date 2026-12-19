@@ -162,6 +162,46 @@ void xeno_b243_gemv2(const uint8_t *in, const float *act, size_t n, float out[2]
 #endif
 }
 
+/* AVX2 dot of 4 rows against the same activation (the real GEMV shape). */
+void xeno_b243_gemv4(const uint8_t *in, const float *act, size_t n, float out[4]) {
+#if defined(__AVX2__)
+    const size_t stride = n / 5;
+    __m256 acc[8];
+    for (int r = 0; r < 8; r++) acc[r] = _mm256_setzero_ps();
+    for (size_t g = 0; g < n; g += B243_GROUP) {
+        const size_t go = (g / B243_GROUP) * 32;
+        __m256i b16[8]; /* row r: bytes [0..15] and [16..31], widened to 16-bit */
+        for (int r = 0; r < 4; r++) {
+            const __m256i v = _mm256_loadu_si256((const __m256i *)(in + (size_t)r * stride + go));
+            b16[2 * r] = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v));
+            b16[2 * r + 1] = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1));
+        }
+        for (uint32_t nd = 0; nd < 5; nd++) {
+            const float *a = act + g + nd * 32;
+            const __m256 v0 = _mm256_loadu_ps(a + 0), v1 = _mm256_loadu_ps(a + 8);
+            const __m256 v2 = _mm256_loadu_ps(a + 16), v3 = _mm256_loadu_ps(a + 24);
+            for (int r = 0; r < 4; r++) {
+                __m256i d = b243_val(b16[2 * r], nd);
+                acc[2 * r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(d))), v0, acc[2 * r]);
+                acc[2 * r + 1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(d, 1))), v1, acc[2 * r + 1]);
+                d = b243_val(b16[2 * r + 1], nd);
+                acc[2 * r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(d))), v2, acc[2 * r]);
+                acc[2 * r + 1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(d, 1))), v3, acc[2 * r + 1]);
+            }
+        }
+    }
+    for (int r = 0; r < 4; r++) {
+        __m256 s = _mm256_add_ps(acc[2 * r], acc[2 * r + 1]);
+        __m128 h = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+        h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        h = _mm_add_ss(h, _mm_shuffle_ps(h, h, 1));
+        out[r] = _mm_cvtss_f32(h);
+    }
+#else
+    for (int r = 0; r < 4; r++) out[r] = xeno_b243_dot(in + (size_t)r * (n / 5), act, n);
+#endif
+}
+
 /* ------------------------------- self-test ------------------------------- */
 
 static uint32_t rng = 12345u;
@@ -206,19 +246,25 @@ static int selftest(void) {
     double rel = fabs((double)avx - ref) / (fabs(ref) + 1e-30);
     printf("dot scalar %.6f | avx2 %.6f | rel %.3e %s\n", ref, avx, rel, rel < 1e-5 ? "OK" : "FAIL");
     if (!(rel < 1e-5)) fails++;
-    /* 2-row GEMV against the same activation */
+    /* 2- and 4-row GEMV against the same activation */
     {
-        uint8_t *pk2 = malloc(2 * n / 5 + 64);
-        memcpy(pk2, pk, n / 5);
-        memcpy(pk2 + n / 5, pk, n / 5); /* the same row twice: both outputs must match */
-        float o2[2];
-        xeno_b243_gemv2(pk2, act, n, o2);
-        double r0 = fabs((double)o2[0] - ref) / (fabs(ref) + 1e-30);
-        double r1 = fabs((double)o2[1] - ref) / (fabs(ref) + 1e-30);
-        printf("gemv2 %.6f / %.6f | rel %.3e / %.3e %s\n", o2[0], o2[1], r0, r1,
-               (r0 < 1e-5 && r1 < 1e-5) ? "OK" : "FAIL");
-        if (!(r0 < 1e-5 && r1 < 1e-5)) fails++;
-        free(pk2);
+        uint8_t *pkm = malloc(4 * n / 5 + 64);
+        for (int r = 0; r < 4; r++) memcpy(pkm + (size_t)r * n / 5, pk, n / 5); /* the same row 4x */
+        float o2[2], o4[4];
+        xeno_b243_gemv2(pkm, act, n, o2);
+        xeno_b243_gemv4(pkm, act, n, o4);
+        double worst = 0;
+        for (int r = 0; r < 2; r++) {
+            double q = fabs((double)o2[r] - ref) / (fabs(ref) + 1e-30);
+            if (q > worst) worst = q;
+        }
+        for (int r = 0; r < 4; r++) {
+            double q = fabs((double)o4[r] - ref) / (fabs(ref) + 1e-30);
+            if (q > worst) worst = q;
+        }
+        printf("gemv2/gemv4 worst rel %.3e %s\n", worst, worst < 1e-5 ? "OK" : "FAIL");
+        if (!(worst < 1e-5)) fails++;
+        free(pkm);
     }
     /* dense reference from the raw trits, to prove the dot is the real product */
     double dense = 0;
@@ -243,11 +289,10 @@ static int bench(void) {
         act[i] = (float)((int)(next_u32() % 2001) - 1000) / 1000.0f;
     }
     size_t len = xeno_b243_pack(t, n, pk);
-    uint8_t *pk2 = malloc(2 * n / 5 + 64);
-    memcpy(pk2, pk, n / 5);
-    memcpy(pk2 + n / 5, pk, n / 5);
-    double best_s = 1e9, best_a = 1e9, best_g = 1e9;
-    float rs = 0, ra = 0, ro[2] = {0, 0};
+    uint8_t *pk2 = malloc(4 * n / 5 + 64);
+    for (int r = 0; r < 4; r++) memcpy(pk2 + (size_t)r * n / 5, pk, n / 5);
+    double best_s = 1e9, best_a = 1e9, best_g = 1e9, best_g4 = 1e9;
+    float rs = 0, ra = 0, ro[2] = {0, 0}, ro4[4] = {0, 0, 0, 0};
     for (int r = 0; r < 3; r++) {
         double t0 = now_cpu();
         rs = xeno_b243_dot(pk, act, n);
@@ -261,6 +306,10 @@ static int bench(void) {
         xeno_b243_gemv2(pk2, act, n, ro);
         double tg = now_cpu() - t0;
         if (tg < best_g) best_g = tg;
+        t0 = now_cpu();
+        xeno_b243_gemv4(pk2, act, n, ro4);
+        double tg4 = now_cpu() - t0;
+        if (tg4 < best_g4) best_g4 = tg4;
     }
     printf("bench n=%zuM weights, B243 %.4f b/w (%zu B), min of 3:\n", n >> 20, (double)len * 8 / (double)n, len);
     printf("  dot scalar  %6.3f s  %7.1f Mw/s\n", best_s, n / best_s / 1e6);
@@ -268,6 +317,8 @@ static int bench(void) {
            best_a, n / best_a / 1e6, best_s / best_a, rs, ra);
     printf("  gemv2 avx2  %6.3f s  %7.1f Mw/s  (%.2fx the 1-row dot, 2 rows share the act loads)  results %.4f / %.4f\n",
            best_g, 2.0 * n / best_g / 1e6, best_a / (best_g / 2), ro[0], ro[1]);
+    printf("  gemv4 avx2  %6.3f s  %7.1f Mw/s  (%.2fx the 1-row dot, 4 rows share the act loads)  results %.4f / %.4f\n",
+           best_g4, 4.0 * n / best_g4 / 1e6, best_a / (best_g4 / 4), ro4[0], ro4[3]);
     free(pk2);
     free(t); free(pk); free(act);
     return 0;
