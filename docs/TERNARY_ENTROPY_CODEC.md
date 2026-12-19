@@ -153,6 +153,19 @@ recommended kernel. The best runner instance measured the 1-row dot at
 **8542.9 Mw/s** (4.96x scalar, same run) - the runner CPU varies up to ~2.7x
 between instances, so quote the within-run ratios.
 
+### int8 activation path
+
+`xeno_b243_dotq8` / `xeno_b243_gemv2q8` quantize the activation to int8 per
+256-block (the q8_K convention, `xeno_b243_quant_act`) and accumulate exact
+integer products in 16-bit lanes (`madd_epi16`), one horizontal reduction per
+scale block; the int64 reference is checked in the self-test (rel 7e-06).
+Runner numbers (run 50551499985): dot int8 **16483.6 Mw/s = 1.92x** the f32
+dot, 2-row int8 **18034.0 Mw/s = 2.11x** - the best kernel measured. Caveat:
+the int8/f32 ratio is instance-dependent (0.94x on the run 50551185910
+instance), because the f32 path compiled with `-march=native` gets wider SIMD
+on some runner CPUs while the int8 path is fixed AVX2. The 2-row sharing is
+the part that is consistent across instances (1.10-1.62x).
+
 ### Why there is no B243 llama.cpp hook yet
 
 A B243 group is 160 weights but a TQ1_0 scale covers 256, and the two never
