@@ -49,6 +49,10 @@ Static rANS, one 4-symbol table per 64 Ki-symbol block:
   `sym | freq << 2 | cum << 14`, so one load gives the whole state update -
   no second dependent lookup of `freq`/`cum`.
 - Symbols come from the caller as bytes `0..3`, one code per byte.
+- **Fused decode+dot** (`xeno_t3_gemv`): the symbol goes from the LUT straight
+  into a multiply-accumulate with the activation - the weights are never
+  materialised in memory. Bit-exact against decode-then-dot (same per-lane
+  accumulation order), 1.53x faster on the runner (run 50537931173).
 
 ## Format
 
@@ -97,21 +101,27 @@ separately.
 
 ## Speed
 
-`./xeno_t3 bench` (256M symbols of the measured BitNet mix, min of 3) on the
-2-core dev laptop - **not citable**: the CI job `ci.yml` runs the same bench on
-the runner for authoritative numbers. v2 (4 lanes + packed LUT) vs v1 (1 lane,
-search loop), same machine:
+`./xeno_t3 bench` (256M symbols of the measured BitNet mix, min of 3). Runner
+numbers from `bench.yml` run **50537931173** (xeno-llamacpp; the runner is a
+shared VM, so ranges and within-run ratios are what to quote):
 
-```
-v2: unpack 234.2 Msym/s | decode/blk 257.6 Msym/s | raw read 6763.7 MB/s -> 105.0x
-v1: unpack  73.3 Msym/s | decode/blk  57.2 Msym/s | raw read 5658.7 MB/s -> 395.6x
-```
+| | v1 | v2 (4 lanes + packed LUT) |
+|---|---:|---:|
+| unpack | 165.2 Msym/s | **~700 Msym/s** |
+| decode one block at a time | 172.7 Msym/s | **~696 Msym/s** |
+| raw read baseline | 17.8 GB/s | ~26 GB/s |
+| decode cost vs raw read | 412.7x | **~149x** |
 
-The honest verdict: the decoder is now ~3.5-4.5x faster, but still ~2 orders of
+Fused decode+dot (`xeno_t3_gemv`, weights never materialised, bit-exact against
+the two-step reference asserted in the bench): **723.6 Msym/s vs 565 Msym/s
+two-step, 1.53x** (same run, 3 repeats: 1.53x / 1.53x / 1.53x).
+
+The honest verdict: the decoder is ~4x faster than v1 but still ~2 orders of
 magnitude slower than a plain read of the same weights. An in-place decoder is
 a **memory and disk** win (0.78x bytes, bounded peak), not a speed win - fused
-decode+dot stays decode-bound. 8 lanes and a vectorised state update were
-measured/tried: no gain, because renormalisation stays scalar per lane.
+decode+dot is 1.53x better than decode-then-dot, but stays decode-bound.
+8 lanes and a vectorised state update were measured/tried: no gain, because
+renormalisation stays scalar per lane.
 
 ## Honest limits
 

@@ -24,8 +24,10 @@ llama.cpp / ggml.
   ternary `{-1,0,+1}` payloads (the `TQ1_0` / `i2_s` weight streams). On whole
   BitNet-style GGUFs: **1.5627-1.5874 b/w**, 1.063-1.080x smaller than `TQ1_0`
   (1.6875 b/w) and 1.26-1.28x than the native 2-bit storage, roundtrip
-  bit-exact. Design, entropy measurements and limits:
-  [`docs/TERNARY_ENTROPY_CODEC.md`](docs/TERNARY_ENTROPY_CODEC.md).
+  bit-exact. A fused decode+dot GEMV (`xeno_t3_gemv`) multiplies straight from
+  the compressed stream without materialising the weights: bit-exact against
+  decode-then-dot, 1.53x faster on the runner. Design, entropy measurements and
+  limits: [`docs/TERNARY_ENTROPY_CODEC.md`](docs/TERNARY_ENTROPY_CODEC.md).
 - **llama.cpp patch: not applied.** llama.cpp is not vendored here, so the type
   is not registered in `ggml`; the header mirrors the ggml contract (block size,
   type size, dequantize, vec_dot) so it can be dropped into a type table.
