@@ -39,6 +39,23 @@ jobs:
             ./xeno_t3 bench
             echo
           done | tee "bench-results/t3-bench-${GITHUB_RUN_ID}.log"
+      - name: A/B against the previous codec revision (paired, same runner)
+        run: |
+          prev=$(git rev-parse HEAD~1 2>/dev/null || true)
+          if [ -n "$prev" ] && git show "$prev:xeno_t3.c" > /tmp/xeno_t3_prev.c 2>/dev/null; then
+            gcc -O3 -march=native -std=c99 /tmp/xeno_t3_prev.c -o xeno_t3_prev -lm || true
+          fi
+          if [ -x ./xeno_t3_prev ]; then
+            for r in 1 2 3; do
+              echo "== repeat $r previous ($prev)"
+              ./xeno_t3_prev bench
+              echo "== repeat $r current"
+              ./xeno_t3 bench
+              echo
+            done | tee "bench-results/t3-ab-${GITHUB_RUN_ID}.log"
+          else
+            echo "no compilable previous xeno_t3.c - A/B skipped"
+          fi
       - name: Upload logs
         uses: actions/upload-artifact@v4
         with:
