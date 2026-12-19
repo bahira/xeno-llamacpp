@@ -142,6 +142,12 @@ Runner numbers (`bench.yml` run 50546060527): dot AVX2 **4378.3 Mw/s** vs
 BitNet-2B). The dot is also verified against the dense product (rel 5.6e-06,
 float order only). For tokens/s, B243 is the format; T3 stays the storage one.
 
+The 2-row GEMV (`xeno_b243_gemv2`, sharing the activation loads) measured
+**5148.8 Mw/s, 1.62x the 1-row dot** on the runner (run 50547985749; the 1-row
+dot 3169.6 Mw/s there), exactness checked against the scalar reference in the
+self-test. That is the shape real inference uses - many rows against one
+activation - so it is the number that matters for a llama.cpp hook.
+
 ## Honest limits
 
 - No speed claim: the implementation is scalar and single-threaded, and this
