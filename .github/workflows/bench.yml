@@ -1,0 +1,56 @@
+# Bench workflow: runs the ternary codec bench on a standardised runner and keeps
+# the raw output as an artifact (and in the repo on demand), like xeno-u's bench.yml.
+# Why: the dev machine is a noisy 2-core laptop; runner numbers are the citable ones.
+# Caveat: the runner is a shared VM - timings swing between instances, so the log
+# records ratios and absolute numbers together, and nothing is asserted on timings.
+name: bench
+
+on:
+  push:
+    branches: [main]
+    paths: ['xeno_t3.c', '.github/workflows/bench.yml']
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Commit the logs back into the repo'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  t3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the commit-back step rebases on origin/main
+      - name: Build (strict)
+        run: gcc -O3 -march=native -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3 -lm
+      - name: Self-test
+        run: |
+          mkdir -p bench-results
+          ./xeno_t3 | tee "bench-results/t3-selftest-${GITHUB_RUN_ID}.log"
+      - name: Bench (3 repeats: the spread is part of the data)
+        run: |
+          for r in 1 2 3; do
+            echo "== repeat $r"
+            ./xeno_t3 bench
+            echo
+          done | tee "bench-results/t3-bench-${GITHUB_RUN_ID}.log"
+      - name: Upload logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3-bench-${{ github.run_id }}
+          path: bench-results/
+          retention-days: 90
+      - name: Commit logs back (manual trigger only)
+        if: github.event_name == 'workflow_dispatch' && inputs.commit
+        run: |
+          git config user.name "xeno-bench-bot"
+          git config user.email "bench-bot@users.noreply.github.com"
+          git add bench-results
+          git commit -m "bench: T3 logs from run ${GITHUB_RUN_ID} [skip ci]" || exit 0
+          git pull --rebase --autostash origin main
+          git push origin main

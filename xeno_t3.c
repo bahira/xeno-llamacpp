@@ -1,20 +1,27 @@
 /*
- * xeno_t3.c - XENO-T3: ternary entropy codec (static rANS, 3-symbol tables).
+ * xeno_t3.c - XENO-T3: ternary entropy codec (interleaved rANS, 4-symbol tables).
  *
  * Ternary weights {-1, 0, +1} are near-iid: H0 = 1.5553-1.5801 b/w measured on
  * BitNet-style GGUFs, and an order-1 context gains only 0.004-0.007 b/w
- * (docs/goal/ternary-entropy-codec.md). So the codec is a static rANS with a
- * 3-symbol table (L = 2048) per 64 Ki block: it reaches H0 to within the block
+ * (docs/TERNARY_ENTROPY_CODEC.md). So the codec is a static rANS with a
+ * 4-symbol table (L = 2048) per 64 Ki block: it reaches H0 to within the block
  * header, and no context model is needed.
  *
- * Symbols are bytes 0..2 (one trit per byte). Layout:
- *   "XT3\1" | u32 total_n | blocks
- * block: u32 n | u16 freq[3] (sum 2048) | u32 final_state | u32 len | payload
- * The decoder re-checks the final state (x == L again) and the payload length,
- * so corruption is rejected instead of silently decoded.
+ * Speed: T3_LANES = 4 independent rANS states, each with its own byte stream,
+ * so the decoder runs 4 dependency chains at once (ILP) instead of one; a
+ * 2048-entry slot->symbol LUT per block replaces the search over the symbol
+ * ranges. The table math is unchanged, so the ratio is the same as 1 lane.
  *
- * Build: gcc -O3 -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3
+ * Symbols are bytes 0..3 (one code per byte). Layout (v2):
+ *   "XT3\2" | u32 total_n | blocks
+ * block: u32 n | u16 freq[4] (sum 2048) | u32 state[4] | u32 len[4] | payloads
+ * Symbol i belongs to lane i % 4. Each lane's final state is re-checked
+ * (x == L again) and its payload fully consumed, so corruption is rejected
+ * instead of silently decoded.
+ *
+ * Build: gcc -O3 -march=native -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3 -lm
  *   ./xeno_t3                       self-test
+ *   ./xeno_t3 bench                 throughput
  *   ./xeno_t3 pack in.trits out.t3
  *   ./xeno_t3 unpack in.t3 out.trits
  */
@@ -31,12 +38,11 @@
 #define T3_BL (T3_L << T3_RB)
 #define T3_BLOCK (1u << 16)
 #define T3_NS 4u
-#define T3_HDR (4u + T3_NS * 2u + 8u) /* u32 n + NS*u16 freq + u32 state + u32 len */
+#define T3_LANES 4u
+#define T3_HDR (4u + T3_NS * 2u + 8u * T3_LANES) /* u32 n + NS*u16 freq + LANES*(state+len) */
 
 typedef struct {
     size_t hdr_off; /* from the stream start */
-    size_t pay_off;
-    uint32_t pay_len;
     uint32_t n;
 } t3_block_ref;
 
@@ -67,20 +73,90 @@ static void t3_norm(const uint32_t cnt[T3_NS], uint32_t n, uint16_t freq[T3_NS])
         if (f == 0) f = 1;
         freq[s] = (uint16_t)f;
         sum += f;
-        if (freq[s] > freq[big]) big = s;
+        if (freq[s] > freq[big]) big = (int)s;
     }
-    /* pin the sum to exactly T3_L on the largest symbol: with 3 symbols and a
-     * minimum of 1, the largest is at least T3_L - 2 after the shift */
     freq[big] = (uint16_t)((int32_t)freq[big] + ((int32_t)T3_L - (int32_t)sum));
 }
 
+static void t3_cum(const uint16_t freq[T3_NS], uint32_t cum[T3_NS]) {
+    cum[0] = 0;
+    for (uint32_t s = 1; s < T3_NS; s++) cum[s] = cum[s - 1] + freq[s - 1];
+}
+
+static void t3_lut(const uint16_t freq[T3_NS], const uint32_t cum[T3_NS], uint32_t lut[T3_L]) {
+    for (uint32_t s = 0; s < T3_NS; s++)
+        for (uint32_t i = 0; i < freq[s]; i++)
+            lut[cum[s] + i] = s | ((uint32_t)freq[s] << 2) | (cum[s] << 14);
+}
+
+/* one symbol of lane l: state update + byte refill. The LUT entry holds
+ * sym | freq << 2 | cum << 14, so no second dependent load is needed. */
+#define T3_DEC(l, at) do { \
+    uint32_t slot = x[l] & T3_MASK; \
+    uint32_t e = lut[slot]; \
+    out[(at)] = (uint8_t)(e & 3u); \
+    x[l] = ((e >> 2) & 0xFFFu) * (x[l] >> T3_K) + slot - (e >> 14); \
+    if (x[l] < T3_L) x[l] = (x[l] << 8) | *p[l]++; \
+} while (0)
+
+/* Decode the block whose header starts at `o`. Returns 0 and the next offset,
+ * or a negative error. `out` must hold T3_BLOCK symbols. */
+static int t3_decode_at(const uint8_t *in, size_t in_len, size_t o, uint8_t *out,
+                        uint32_t *bn_out, size_t *next_o) {
+    if (in_len - o < T3_HDR) return -3;
+    uint32_t bn = t3_get_u32(in + o);
+    if (bn == 0 || bn > T3_BLOCK) return -4;
+    o += 4;
+    uint16_t freq[T3_NS];
+    uint32_t cum[T3_NS], sum = 0;
+    for (uint32_t s = 0; s < T3_NS; s++) {
+        freq[s] = (uint16_t)((uint32_t)in[o] | ((uint32_t)in[o + 1] << 8));
+        o += 2;
+        if (freq[s] == 0) return -4;
+        cum[s] = sum;
+        sum += freq[s];
+    }
+    if (sum != T3_L) return -4;
+    uint32_t x[T3_LANES], plen[T3_LANES];
+    for (uint32_t l = 0; l < T3_LANES; l++) { x[l] = t3_get_u32(in + o); o += 4; }
+    for (uint32_t l = 0; l < T3_LANES; l++) { plen[l] = t3_get_u32(in + o); o += 4; }
+    const uint8_t *p[T3_LANES], *end[T3_LANES];
+    uint32_t lut[T3_L];
+    t3_lut(freq, cum, lut);
+    for (uint32_t l = 0; l < T3_LANES; l++) {
+        if (x[l] < T3_L || x[l] >= T3_BL || plen[l] > in_len - o) return -5;
+        p[l] = in + o;
+        end[l] = p[l] + plen[l];
+        o += plen[l];
+    }
+    size_t i = 0;
+    for (; i + T3_LANES <= bn; i += T3_LANES) {
+        T3_DEC(0, i + 0); T3_DEC(1, i + 1); T3_DEC(2, i + 2); T3_DEC(3, i + 3);
+    }
+    for (; i < bn; i++) {
+        size_t l = i & (T3_LANES - 1);
+        uint32_t slot = x[l] & T3_MASK;
+        uint32_t e = lut[slot];
+        out[i] = (uint8_t)(e & 3u);
+        x[l] = ((e >> 2) & 0xFFFu) * (x[l] >> T3_K) + slot - (e >> 14);
+        if (x[l] < T3_L) x[l] = (x[l] << 8) | *p[l]++;
+    }
+    for (uint32_t l = 0; l < T3_LANES; l++) {
+        if (x[l] != T3_L) return -7; /* integrity: every lane starts at L */
+        if (p[l] != end[l]) return -8; /* trailing payload bytes */
+    }
+    *bn_out = bn;
+    *next_o = o;
+    return 0;
+}
+
 size_t xeno_t3_bound(size_t n) {
-    return 8 + n * 2 + ((n + T3_BLOCK - 1) / T3_BLOCK + 1) * (T3_HDR + 8);
+    return 8 + n + ((n + T3_BLOCK - 1) / T3_BLOCK + 1) * (T3_HDR + 32);
 }
 
 size_t xeno_t3_pack(const uint8_t *trits, size_t n, uint8_t *out) {
     size_t o = 4;
-    memcpy(out, "XT3\1", 4);
+    memcpy(out, "XT3\2", 4);
     t3_put_u32(out + o, (uint32_t)n);
     o += 4;
     for (size_t b0 = 0; b0 < n; b0 += T3_BLOCK) {
@@ -88,66 +164,50 @@ size_t xeno_t3_pack(const uint8_t *trits, size_t n, uint8_t *out) {
         uint32_t cnt[T3_NS] = {0};
         for (size_t i = 0; i < bn; i++) cnt[trits[b0 + i]]++;
         uint16_t freq[T3_NS];
-        t3_norm(cnt, (uint32_t)bn, freq);
         uint32_t cum[T3_NS];
-        cum[0] = 0;
-        for (uint32_t s = 1; s < T3_NS; s++) cum[s] = cum[s - 1] + freq[s - 1];
-        uint8_t *sc = malloc(bn * 2 + 8);
+        t3_norm(cnt, (uint32_t)bn, freq);
+        t3_cum(freq, cum);
+        size_t lane_cap = bn / T3_LANES + 8; /* at most one renorm byte per symbol */
+        uint8_t *sc = malloc(lane_cap * T3_LANES);
+        size_t lane_off[T3_LANES];
+        uint32_t x[T3_LANES];
         if (!sc) return 0;
-        size_t sp = bn * 2 + 8; /* bytes are written backwards, then copied forward */
-        uint32_t x = T3_L;
-        for (size_t i = bn; i-- > 0;) {
-            uint32_t s = trits[b0 + i], f = freq[s], c = cum[s];
-            while (x >= (f << T3_RB)) { sc[--sp] = (uint8_t)(x & 0xFF); x >>= 8; }
-            x = (x / f) * T3_L + (x % f) + c;
+        for (size_t l = 0; l < T3_LANES; l++) {
+            lane_off[l] = (l + 1) * lane_cap; /* each lane writes backwards in its region */
+            x[l] = T3_L;
         }
-        size_t plen = (bn * 2 + 8) - sp;
+        for (size_t i = bn; i-- > 0;) {
+            size_t l = i & (T3_LANES - 1);
+            uint32_t s = trits[b0 + i], f = freq[s], c = cum[s];
+            while (x[l] >= (f << T3_RB)) { sc[--lane_off[l]] = (uint8_t)(x[l] & 0xFF); x[l] >>= 8; }
+            x[l] = (x[l] / f) * T3_L + (x[l] % f) + c;
+        }
         t3_put_u32(out + o, (uint32_t)bn); o += 4;
         for (uint32_t s = 0; s < T3_NS; s++) { out[o++] = (uint8_t)freq[s]; out[o++] = (uint8_t)(freq[s] >> 8); }
-        t3_put_u32(out + o, x); o += 4;
-        t3_put_u32(out + o, (uint32_t)plen); o += 4;
-        memcpy(out + o, sc + sp, plen);
-        o += plen;
+        for (size_t l = 0; l < T3_LANES; l++) { t3_put_u32(out + o, x[l]); o += 4; }
+        for (size_t l = 0; l < T3_LANES; l++) { t3_put_u32(out + o, (uint32_t)((l + 1) * lane_cap - lane_off[l])); o += 4; }
+        for (size_t l = 0; l < T3_LANES; l++) {
+            size_t plen = (l + 1) * lane_cap - lane_off[l];
+            memcpy(out + o, sc + lane_off[l], plen);
+            o += plen;
+        }
         free(sc);
     }
     return o;
 }
 
 int xeno_t3_unpack(const uint8_t *in, size_t in_len, uint8_t *trits, size_t n) {
-    if (in_len < 8 || memcmp(in, "XT3\1", 4) != 0) return -1;
-    size_t o = 4;
-    if (t3_get_u32(in + o) != n) return -2;
-    o += 4;
+    if (in_len < 8 || memcmp(in, "XT3\2", 4) != 0) return -1;
+    if (t3_get_u32(in + 4) != n) return -2;
+    size_t o = 8;
     for (size_t b0 = 0; b0 < n;) {
-        if (in_len - o < T3_HDR) return -3;
-        uint32_t bn = t3_get_u32(in + o); o += 4;
-        uint32_t freq[T3_NS], cum[T3_NS], sum = 0;
-        for (uint32_t s = 0; s < T3_NS; s++) {
-            freq[s] = (uint32_t)in[o] | ((uint32_t)in[o + 1] << 8);
-            o += 2;
-            if (freq[s] == 0) return -4;
-            cum[s] = sum;
-            sum += freq[s];
-        }
-        if (sum != T3_L || bn == 0 || bn > n - b0 || bn > T3_BLOCK) return -4;
-        uint32_t x = t3_get_u32(in + o); o += 4;
-        uint32_t plen = t3_get_u32(in + o); o += 4;
-        if (x < T3_L || x >= T3_BL || plen > in_len - o) return -5;
-        const uint8_t *p = in + o, *end = p + plen;
-        for (uint32_t i = 0; i < bn; i++) {
-            uint32_t slot = x & T3_MASK, s = 0;
-            while (slot >= cum[s] + freq[s]) s++;
-            x = freq[s] * (x >> T3_K) + slot - cum[s];
-            while (x < T3_L) {
-                if (p >= end) return -6;
-                x = (x << 8) | *p++;
-            }
-            trits[b0 + i] = (uint8_t)s;
-        }
-        if (x != T3_L) return -7; /* integrity: the encoder starts at L */
-        if (p != end) return -8;  /* trailing payload bytes */
-        o += plen;
+        uint32_t bn;
+        size_t next;
+        int rc = t3_decode_at(in, in_len, o, trits + b0, &bn, &next);
+        if (rc != 0) return rc;
+        if (bn > n - b0) return -4;
         b0 += bn;
+        o = next;
     }
     return (int)o - (int)in_len; /* 0 means the whole input was consumed */
 }
@@ -158,7 +218,7 @@ int xeno_t3_index(const uint8_t *in, size_t in_len, t3_index *idx) {
     idx->blocks = NULL;
     idx->n_blocks = 0;
     idx->total_n = 0;
-    if (in_len < 8 || memcmp(in, "XT3\1", 4) != 0) return -1;
+    if (in_len < 8 || memcmp(in, "XT3\2", 4) != 0) return -1;
     uint32_t total = t3_get_u32(in + 4);
     size_t o = 8, cap = 0, seen = 0;
     while (o < in_len) {
@@ -170,13 +230,16 @@ int xeno_t3_index(const uint8_t *in, size_t in_len, t3_index *idx) {
             if (f == 0) { xeno_t3_index_free(idx); return -4; }
             sum += f;
         }
-        uint32_t x = t3_get_u32(in + o + 4 + T3_NS * 2);
-        uint32_t plen = t3_get_u32(in + o + 8 + T3_NS * 2);
-        if (sum != T3_L || bn == 0 || bn > total - seen || plen > in_len - o - T3_HDR) {
-            xeno_t3_index_free(idx);
-            return -4;
+        if (sum != T3_L || bn == 0 || bn > total - seen || bn > T3_BLOCK) { xeno_t3_index_free(idx); return -4; }
+        uint32_t x0 = t3_get_u32(in + o + 4 + T3_NS * 2);
+        if (x0 < T3_L || x0 >= T3_BL) { xeno_t3_index_free(idx); return -5; }
+        uint32_t pay = 0;
+        for (uint32_t l = 0; l < T3_LANES; l++) {
+            uint32_t pl = t3_get_u32(in + o + 4 + T3_NS * 2 + 4 * T3_LANES + 4 * l);
+            if (pl > in_len - o) { xeno_t3_index_free(idx); return -3; }
+            pay += pl;
         }
-        if (x < T3_L || x >= T3_BL) { xeno_t3_index_free(idx); return -5; }
+        if (pay > in_len - o - T3_HDR) { xeno_t3_index_free(idx); return -3; }
         if (idx->n_blocks == cap) {
             cap = cap ? cap * 2 : 64;
             t3_block_ref *nb = realloc(idx->blocks, cap * sizeof *nb);
@@ -184,12 +247,10 @@ int xeno_t3_index(const uint8_t *in, size_t in_len, t3_index *idx) {
             idx->blocks = nb;
         }
         idx->blocks[idx->n_blocks].hdr_off = o;
-        idx->blocks[idx->n_blocks].pay_off = o + T3_HDR;
-        idx->blocks[idx->n_blocks].pay_len = plen;
         idx->blocks[idx->n_blocks].n = bn;
         idx->n_blocks++;
         seen += bn;
-        o += T3_HDR + plen;
+        o += T3_HDR + pay;
     }
     if (o != in_len || seen != total) { xeno_t3_index_free(idx); return -2; }
     idx->total_n = total;
@@ -205,31 +266,9 @@ void xeno_t3_index_free(t3_index *idx) {
 int xeno_t3_decode_block(const uint8_t *in, size_t in_len, const t3_index *idx,
                          size_t block, uint8_t *out) {
     if (block >= idx->n_blocks) return -10;
-    const t3_block_ref *r = &idx->blocks[block];
-    if (r->pay_off + r->pay_len > in_len) return -3;
-    const uint8_t *h = in + r->hdr_off;
-    uint32_t freq[T3_NS], cum[T3_NS], sum = 0;
-    for (uint32_t s = 0; s < T3_NS; s++) {
-        freq[s] = (uint32_t)h[4 + 2 * s] | ((uint32_t)h[5 + 2 * s] << 8);
-        cum[s] = sum;
-        sum += freq[s];
-    }
-    uint32_t x = t3_get_u32(h + 4 + T3_NS * 2);
-    if (sum != T3_L || x < T3_L || x >= T3_BL) return -4;
-    const uint8_t *p = in + r->pay_off, *end = p + r->pay_len;
-    for (uint32_t i = 0; i < r->n; i++) {
-        uint32_t slot = x & T3_MASK, s = 0;
-        while (slot >= cum[s] + freq[s]) s++;
-        x = freq[s] * (x >> T3_K) + slot - cum[s];
-        while (x < T3_L) {
-            if (p >= end) return -6;
-            x = (x << 8) | *p++;
-        }
-        out[i] = (uint8_t)s;
-    }
-    if (x != T3_L) return -7;
-    if (p != end) return -8;
-    return 0;
+    uint32_t bn;
+    size_t next;
+    return t3_decode_at(in, in_len, idx->blocks[block].hdr_off, out, &bn, &next);
 }
 
 /* ------------------------------- self-test ------------------------------- */
@@ -246,7 +285,7 @@ static int selftest(void) {
                                       {0.98, 0.01, 0.01, 0.0},     /* near-constant */
                                       {0.0, 1.0, 0.0, 0.0},        /* one symbol only */
                                       {0.289, 0.422, 0.289, 1e-5}}; /* 4th code, i2_s quirk */
-    static const size_t sizes[] = {0, 1, 2, 100, T3_BLOCK - 1, T3_BLOCK, T3_BLOCK + 1, 200000};
+    static const size_t sizes[] = {0, 1, 2, 3, 5, 100, T3_BLOCK - 1, T3_BLOCK, T3_BLOCK + 3, 200000};
     int fails = 0;
     for (size_t di = 0; di < sizeof dists / sizeof dists[0]; di++) {
         for (size_t zi = 0; zi < sizeof sizes / sizeof sizes[0]; zi++) {
@@ -281,10 +320,12 @@ static int selftest(void) {
                 xeno_t3_index_free(&idx);
                 if (bad) printf("FAIL block-access dist=%zu n=%zu\n", di, n);
             }
-            if (!bad && n >= T3_BLOCK) { /* corruption must be rejected */
-                pk[T3_HDR + 8 + 4 + 1] ^= 0x40;
-                bad = xeno_t3_unpack(pk, len, rt, n) == 0;
-                pk[T3_HDR + 8 + 4 + 1] ^= 0x40;
+            if (!bad && n >= T3_BLOCK) { /* a flipped byte must be rejected or change the output
+                                          (the stream has no checksum: the sidecar's sha256 is the guarantee) */
+                pk[len / 2] ^= 0x40;
+                int rc2 = xeno_t3_unpack(pk, len, rt, n);
+                bad = rc2 == 0 && memcmp(t, rt, n) == 0;
+                pk[len / 2] ^= 0x40;
             }
             if (bad) {
                 printf("FAIL dist=%zu n=%zu rc=%d\n", di, n, rc);
@@ -297,21 +338,6 @@ static int selftest(void) {
     }
     printf(fails ? "SELF-TEST FAILED (%d)\n" : "SELF-TEST PASS\n", fails);
     return fails ? 1 : 0;
-}
-
-/* --------------------------------- CLI ---------------------------------- */
-
-static uint8_t *read_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *buf = n >= 0 ? malloc(n ? (size_t)n : 1) : NULL;
-    if (buf && fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); buf = NULL; }
-    fclose(f);
-    *len = (size_t)n;
-    return buf;
 }
 
 /* --------------------------------- bench --------------------------------- */
@@ -357,8 +383,8 @@ static int bench(void) {
     }
     if (memcmp(t, rt, n) != 0) { printf("bench: roundtrip MISMATCH\n"); return 1; }
     /* the logical stream is the original i2_s bytes: 4 symbols per byte */
-    printf("bench n=%zuM symbols (%.0f MB of i2_s), T3 %.4f b/w, min of 3:\n",
-           n >> 20, (double)n / 4 / 1e6, (double)len * 8 / (double)n);
+    printf("bench n=%zuM symbols (%.0f MB of i2_s), T3 %.4f b/w, %u lanes, min of 3:\n",
+           n >> 20, (double)n / 4 / 1e6, (double)len * 8 / (double)n, T3_LANES);
     printf("  pack        %6.3f s  %7.1f Msym/s  %6.1f MB/s i2_s\n", best_p, n / best_p / 1e6, n / 4 / best_p / 1e6);
     printf("  unpack      %6.3f s  %7.1f Msym/s  %6.1f MB/s i2_s\n", best_u, n / best_u / 1e6, n / 4 / best_u / 1e6);
     printf("  decode/blk  %6.3f s  %7.1f Msym/s  %6.1f MB/s i2_s  (random access, one 64Ki block at a time)\n",
@@ -369,6 +395,21 @@ static int bench(void) {
     printf("  (checksum %u - the baseline copy is not optimised away)\n", sink);
     free(t); free(rt); free(blk); free(pk); free(dst);
     return 0;
+}
+
+/* --------------------------------- CLI ---------------------------------- */
+
+static uint8_t *read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = n >= 0 ? malloc(n ? (size_t)n : 1) : NULL;
+    if (buf && fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); buf = NULL; }
+    fclose(f);
+    *len = (size_t)n;
+    return buf;
 }
 
 int main(int argc, char **argv) {
@@ -401,6 +442,6 @@ int main(int argc, char **argv) {
         printf("n=%zu -> %s\n", n, argv[3]);
         return 0;
     }
-    fprintf(stderr, "usage: %s [pack|unpack in out]\n", argv[0]);
+    fprintf(stderr, "usage: %s [pack|unpack in out | bench]\n", argv[0]);
     return 2;
 }

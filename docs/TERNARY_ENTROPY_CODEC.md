@@ -41,20 +41,29 @@ Static rANS, one 4-symbol table per 64 Ki-symbol block:
 - Alphabet of 4 codes: true ternary uses 3; the 4th code exists at ~3e-6
   frequency in real `i2_s` GGUFs (5 occurrences in a 1.6M-symbol tensor) and is
   kept so any packed stream round-trips.
-- No context model (measured: it does not pay). The decoder is a slot lookup
-  plus `x = f*(x>>11) + slot - cum` and a byte refill - a handful of ops.
+- No context model (measured: it does not pay).
+- **4 interleaved lanes**: symbol `i` is coded in lane `i % 4`, each lane with
+  its own rANS state and byte stream, so the decoder runs 4 dependency chains
+  in parallel. 8 lanes measured no faster (the chain is no longer the limit).
+- **Packed slot LUT** (2048 u32 per block): each entry holds
+  `sym | freq << 2 | cum << 14`, so one load gives the whole state update -
+  no second dependent lookup of `freq`/`cum`.
 - Symbols come from the caller as bytes `0..3`, one code per byte.
 
 ## Format
 
 ```text
-"XT3\1" | u32 total_n | blocks
-block:  u32 n | u16 freq[4] (sum 2048) | u32 final_state | u32 len | payload
+"XT3\2" | u32 total_n | blocks
+block:  u32 n | u16 freq[4] (sum 2048) | u32 state[4] | u32 len[4] | payloads
 ```
 
 The decoder re-checks `sum(freq) == 2048`, the state range, `x == L` after the
-last symbol (the encoder starts at `L`) and that the payload is fully consumed -
-corruption is rejected instead of silently decoded.
+last symbol of every lane (the encoder starts at `L`) and that each payload is
+fully consumed. There is no embedded checksum by design: a flipped payload byte
+is rejected by these checks in the common case, and otherwise changes the
+output - the sidecar's per-entry sha256 is the guarantee (the self-test asserts
+a flip is never silently identical, measured: rejected on the exact test
+vectors for all but one distribution, where the output differs).
 
 Random access: `xeno_t3_index` parses the block table once (24 B per 64 Ki-symbol
 block) and `xeno_t3_decode_block` decodes any single block on demand into a
@@ -72,16 +81,16 @@ Whole-model measurement over every packed ternary tensor of the local GGUFs
 
 | model | symbols | H0/block | XENO-T3 | vs TQ1_0 | vs i2_s 2-bit | vs FOULEK-243 |
 |---|---:|---:|---:|---:|---:|---:|
-| BitNet-2B | 2084.1M | 1.5506 | **1.5599** | 1.082x | 1.282x | 1.026x |
-| Falcon3-1B | 1132.5M | 1.5762 | **1.5847** | 1.065x | 1.262x | 1.010x |
-| Falcon-E-1B | 1585.5M | 1.5608 | **1.5700** | 1.075x | 1.274x | 1.019x |
+| BitNet-2B | 2084.1M | 1.5506 | **1.5627** | 1.080x | 1.280x | 1.024x |
+| Falcon3-1B | 1132.5M | 1.5762 | **1.5874** | 1.063x | 1.260x | 1.008x |
+| Falcon-E-1B | 1585.5M | 1.5608 | **1.5728** | 1.073x | 1.272x | 1.017x |
 
-The codec sits ~0.008-0.009 b/w above the per-block empirical entropy: block
-header (20 B), the 32-bit final state and byte rounding. On an exact synthetic
-distribution with `H = 1.5` bits exactly (`p = .25/.5/.25`), 65 536 symbols pack
-to 12 323 B against an ideal 12 312 B (H + header).
+The codec sits ~0.011-0.012 b/w above the per-block empirical entropy: block
+header (44 B for 4 lanes), 4 lane states and byte rounding. On an exact
+synthetic distribution with `H = 1.5` bits exactly (`p = .25/.5/.25`),
+65 536 symbols pack to 12 345 B against an ideal 12 312 B (H + header).
 
-Compared with `TQ1_0` the gain is 6.5-8.2 % on the ternary payload alone.
+Compared with `TQ1_0` the gain is 6.3-8.0 % on the ternary payload alone.
 `TQ1_0` also stores a 2-byte scale per 256 weights (0.0625 b/w) which XENO-T3
 does not replace - a full integration would keep the scales raw or code them
 separately.
@@ -89,22 +98,20 @@ separately.
 ## Speed
 
 `./xeno_t3 bench` (256M symbols of the measured BitNet mix, min of 3) on the
-2-core dev laptop - **not citable**, the CI job `ci.yml` runs the same bench on
-the runner for authoritative numbers:
+2-core dev laptop - **not citable**: the CI job `ci.yml` runs the same bench on
+the runner for authoritative numbers. v2 (4 lanes + packed LUT) vs v1 (1 lane,
+search loop), same machine:
 
 ```
-  pack         4.620 s     58.1 Msym/s    14.5 MB/s i2_s
-  unpack       3.663 s     73.3 Msym/s    18.3 MB/s i2_s
-  decode/blk   4.691 s     57.2 Msym/s    14.3 MB/s i2_s  (random access, one 64Ki block at a time)
-  raw read     0.012 s   5658.7 MB/s i2_s  (baseline, no decode): T3 decode costs 395.6x a raw read
+v2: unpack 234.2 Msym/s | decode/blk 257.6 Msym/s | raw read 6763.7 MB/s -> 105.0x
+v1: unpack  73.3 Msym/s | decode/blk  57.2 Msym/s | raw read 5658.7 MB/s -> 395.6x
 ```
 
-The honest verdict: the scalar rANS decoder is ~2 orders of magnitude slower
-than a plain read of the same weights. So an in-place decoder today is a
-**memory and disk** win (0.78x bytes, bounded peak), not a speed win - fused
-decode+dot would be decode-bound until the decoder is optimised (interleaved
-rANS streams, a slot->symbol LUT, SIMD). The load path is where compression
-already pays: fewer bytes from disk.
+The honest verdict: the decoder is now ~3.5-4.5x faster, but still ~2 orders of
+magnitude slower than a plain read of the same weights. An in-place decoder is
+a **memory and disk** win (0.78x bytes, bounded peak), not a speed win - fused
+decode+dot stays decode-bound. 8 lanes and a vectorised state update were
+measured/tried: no gain, because renormalisation stays scalar per lane.
 
 ## Honest limits
 

@@ -20,11 +20,11 @@ llama.cpp / ggml.
   sidecar **662,913,024 B (66.68%)**, rebuilt file sha256-identical
   (`fde39737...`) - so llama.cpp's output and perplexity cannot change.
 - **Ternary entropy codec: implemented and measured** in [`xeno_t3.c`](xeno_t3.c):
-  static rANS with a 4-symbol table per 64 Ki block for ternary `{-1,0,+1}`
-  payloads (the `TQ1_0` / `i2_s` weight streams). On whole BitNet-style GGUFs:
-  **1.5599-1.5847 b/w**, 1.065-1.082x smaller than `TQ1_0` (1.6875 b/w) and
-  1.26-1.28x than the native 2-bit storage, roundtrip bit-exact, corruption
-  rejected. Design, entropy measurements and limits:
+  interleaved rANS (4 lanes) with a packed 4-symbol LUT per 64 Ki block for
+  ternary `{-1,0,+1}` payloads (the `TQ1_0` / `i2_s` weight streams). On whole
+  BitNet-style GGUFs: **1.5627-1.5874 b/w**, 1.063-1.080x smaller than `TQ1_0`
+  (1.6875 b/w) and 1.26-1.28x than the native 2-bit storage, roundtrip
+  bit-exact. Design, entropy measurements and limits:
   [`docs/TERNARY_ENTROPY_CODEC.md`](docs/TERNARY_ENTROPY_CODEC.md).
 - **llama.cpp patch: not applied.** llama.cpp is not vendored here, so the type
   is not registered in `ggml`; the header mirrors the ggml contract (block size,
