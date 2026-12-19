@@ -86,6 +86,26 @@ Compared with `TQ1_0` the gain is 6.5-8.2 % on the ternary payload alone.
 does not replace - a full integration would keep the scales raw or code them
 separately.
 
+## Speed
+
+`./xeno_t3 bench` (256M symbols of the measured BitNet mix, min of 3) on the
+2-core dev laptop - **not citable**, the CI job `ci.yml` runs the same bench on
+the runner for authoritative numbers:
+
+```
+  pack         4.620 s     58.1 Msym/s    14.5 MB/s i2_s
+  unpack       3.663 s     73.3 Msym/s    18.3 MB/s i2_s
+  decode/blk   4.691 s     57.2 Msym/s    14.3 MB/s i2_s  (random access, one 64Ki block at a time)
+  raw read     0.012 s   5658.7 MB/s i2_s  (baseline, no decode): T3 decode costs 395.6x a raw read
+```
+
+The honest verdict: the scalar rANS decoder is ~2 orders of magnitude slower
+than a plain read of the same weights. So an in-place decoder today is a
+**memory and disk** win (0.78x bytes, bounded peak), not a speed win - fused
+decode+dot would be decode-bound until the decoder is optimised (interleaved
+rANS streams, a slot->symbol LUT, SIMD). The load path is where compression
+already pays: fewer bytes from disk.
+
 ## Honest limits
 
 - No speed claim: the implementation is scalar and single-threaded, and this

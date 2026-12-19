@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define T3_K 11u
 #define T3_L (1u << T3_K)
@@ -313,8 +314,66 @@ static uint8_t *read_file(const char *path, size_t *len) {
     return buf;
 }
 
+/* --------------------------------- bench --------------------------------- */
+
+static double now_cpu(void) { return (double)clock() / CLOCKS_PER_SEC; }
+
+static int bench(void) {
+    const size_t n = 256u << 20; /* 256M symbols = 64 MiB of i2_s bytes */
+    uint8_t *t = malloc(n), *rt = malloc(n), *blk = malloc(T3_BLOCK);
+    uint8_t *pk = malloc(xeno_t3_bound(n));
+    for (size_t i = 0; i < n; i++) { /* the measured BitNet mix */
+        double u = (double)next_u32() / 4294967296.0;
+        t[i] = (uint8_t)(u < 0.289 ? 0 : u < 0.711 ? 1 : 2);
+    }
+    double best_p = 1e9, best_u = 1e9, best_b = 1e9, best_c = 1e9;
+    size_t len = 0;
+    uint32_t sink = 0;
+    uint8_t *dst = malloc(n / 4);
+    for (int r = 0; r < 3; r++) {
+        double t0 = now_cpu();
+        for (int k = 0; k < 64; k++) {
+            memcpy(dst, t, n / 4); /* the "without codec" baseline */
+            sink += dst[(size_t)k * 65536]; /* keeps the copy alive */
+        }
+        double tc = (now_cpu() - t0) / 64;
+        if (tc < best_c) best_c = tc;
+        t0 = now_cpu();
+        len = xeno_t3_pack(t, n, pk);
+        double tp = now_cpu() - t0;
+        if (tp < best_p) best_p = tp;
+        t0 = now_cpu();
+        if (xeno_t3_unpack(pk, len, rt, n) != 0) return 1;
+        double tu = now_cpu() - t0;
+        if (tu < best_u) best_u = tu;
+        t3_index idx;
+        if (xeno_t3_index(pk, len, &idx) != 0) return 1;
+        t0 = now_cpu();
+        for (size_t b = 0; b < idx.n_blocks; b++)
+            if (xeno_t3_decode_block(pk, len, &idx, b, blk) != 0) return 1;
+        double tb = now_cpu() - t0;
+        if (tb < best_b) best_b = tb;
+        xeno_t3_index_free(&idx);
+    }
+    if (memcmp(t, rt, n) != 0) { printf("bench: roundtrip MISMATCH\n"); return 1; }
+    /* the logical stream is the original i2_s bytes: 4 symbols per byte */
+    printf("bench n=%zuM symbols (%.0f MB of i2_s), T3 %.4f b/w, min of 3:\n",
+           n >> 20, (double)n / 4 / 1e6, (double)len * 8 / (double)n);
+    printf("  pack        %6.3f s  %7.1f Msym/s  %6.1f MB/s i2_s\n", best_p, n / best_p / 1e6, n / 4 / best_p / 1e6);
+    printf("  unpack      %6.3f s  %7.1f Msym/s  %6.1f MB/s i2_s\n", best_u, n / best_u / 1e6, n / 4 / best_u / 1e6);
+    printf("  decode/blk  %6.3f s  %7.1f Msym/s  %6.1f MB/s i2_s  (random access, one 64Ki block at a time)\n",
+           best_b, n / best_b / 1e6, n / 4 / best_b / 1e6);
+    printf("  T3 stream read at decode: %.1f MB/s\n", (double)len / best_b / 1e6);
+    printf("  raw read    %6.3f s  %7.1f MB/s i2_s  (baseline, no decode): T3 decode costs %.1fx a raw read\n",
+           best_c, (double)n / 4 / best_c / 1e6, best_b / best_c);
+    printf("  (checksum %u - the baseline copy is not optimised away)\n", sink);
+    free(t); free(rt); free(blk); free(pk); free(dst);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 1) return selftest();
+    if (argc == 2 && strcmp(argv[1], "bench") == 0) return bench();
     if (argc == 4 && strcmp(argv[1], "pack") == 0) {
         size_t n, len;
         uint8_t *t = read_file(argv[2], &n);

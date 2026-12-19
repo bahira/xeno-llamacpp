@@ -29,6 +29,9 @@ jobs:
       - name: Ternary entropy codec self-test
         run: ./xeno_t3
 
+      - name: Ternary entropy codec bench
+        run: ./xeno_t3 bench
+
       - name: ASAN/UBSAN
         env:
           ASAN_OPTIONS: detect_leaks=0
