@@ -123,13 +123,12 @@ measured/tried: no gain, because renormalisation stays scalar per lane.
 - Not yet integrated into a GGUF container for `TQ1_0`: the GGUF sidecar
   (`xeno_gguf.py`, mode `t3`) handles `I2_S` tensors (BitNet.cpp's 2-bit packed
   format); `TQ1_0`'s 5-trit groups would need their own extraction. End-to-end
-  proof on BitNet-b1.58-2B-4T: 1,187,801,280 B GGUF -> 1,073,909,760 B sidecar
-  (90.41 %), ternary part 521,017,920 -> 406,367,857 B (77.99 %, 1.5599 b/w),
-  rebuilt file sha256-identical (`4221b252...`). The overall 90.41 % is limited
+  proof on BitNet-b1.58-2B-4T: 1,187,801,280 B GGUF -> 1,074,601,984 B sidecar
+  (90.47 %), ternary part 521,017,920 -> 407,088,224 B (78.13 %, 1.5627 b/w),
+  rebuilt file sha256-identical (`4221b252...`). The overall 90.47 % is limited
   by the model's non-ternary tensors (F32 norms/scales and embeddings stay raw).
-- The 4-symbol table costs ~0.0003 b/w on pure ternary vs a 3-symbol one
-  (measured in the self-test: 1.5703 with the old 3-symbol table at the same
-  distribution).
+- The 4-symbol alphabet and the 4-lane block header cost ~0.011-0.012 b/w
+  above the per-block empirical entropy (measured on the three models above).
 
 ## Reproduce
 
