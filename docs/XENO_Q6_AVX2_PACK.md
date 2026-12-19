@@ -1,5 +1,9 @@
 # XENO Q6 AVX2 Pack (`xeno-llamacpp`)
 
+> **Status: proposal, not code.** The Q6 AVX2 kernel below is not in
+> `xeno_ggml_types.h` yet (only the Q8 AVX2 dot exists; see the README's honest
+> limits and `docs/VERIFIED.md`). This document is the design to implement.
+
 ## 1. Kernel AVX2 Q6 (`xeno_ggml_types.h`)
 ```c
 // AVX2 Q6 dot — production.
