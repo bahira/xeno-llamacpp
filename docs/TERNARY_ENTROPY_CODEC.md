@@ -147,7 +147,11 @@ The 2-row GEMV (`xeno_b243_gemv2`, sharing the activation loads) measured
 dot 3169.6 Mw/s there), exactness checked against the scalar reference in the
 self-test. That is the shape real inference uses - many rows against one
 activation - so it is the number that matters for a llama.cpp hook. The 4-row
-kernel (`xeno_b243_gemv4`) is in too (1.58x locally).
+kernel (`xeno_b243_gemv4`) is in too but does not beat it on the runner
+(11918.8 vs 12333.4 Mw/s, run 50549209239 - register pressure), so 2 rows is the
+recommended kernel. The best runner instance measured the 1-row dot at
+**8542.9 Mw/s** (4.96x scalar, same run) - the runner CPU varies up to ~2.7x
+between instances, so quote the within-run ratios.
 
 ### Why there is no B243 llama.cpp hook yet
 
