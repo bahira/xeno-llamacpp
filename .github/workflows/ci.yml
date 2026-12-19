@@ -18,12 +18,16 @@ jobs:
         run: |
           gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror test_xeno_types.c -o test_xeno_types -lm
           gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror xeno_sidecar.c -o xeno_sidecar -lm
+          gcc -O2 -march=native -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3 -lm
 
       - name: Type tests
         run: ./test_xeno_types
 
       - name: Sidecar self-test
         run: ./xeno_sidecar
+
+      - name: Ternary entropy codec self-test
+        run: ./xeno_t3
 
       - name: ASAN/UBSAN
         env:
