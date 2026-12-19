@@ -126,6 +126,22 @@ job, `bench.yml`, 3 repeats each): branchless renormalisation is **neutral**
 -34 %). The scalar 4-lane decoder is at its practical limit; the remaining gap
 needs a different format (fixed-rate, SIMD-friendly), not more tuning.
 
+## Fixed-rate alternative: XENO-B243
+
+T3 wins on bytes but is sequential. [`xeno_b243.c`](../xeno_b243.c) is the
+speed counterpart: 5 trits per byte (exactly 1.6000 b/w), digits laid out
+`n`-major (32 bytes x 5 digit planes = 160 weights, digit plane `n` multiplying a
+contiguous 32-float activation slice - the TQ1_0 ordering, unlike the original
+FOULEK-243 natural order), and an AVX2 dot whose base-3 digit extraction uses
+division magics verified **exhaustively** over all 243 byte values x 5 digits in
+the self-test.
+
+Runner numbers (`bench.yml` run 50546060527): dot AVX2 **4378.3 Mw/s** vs
+1527.7 scalar (2.87x). Against the T3 fused GEMV (~723 Msym/s, run
+50537931173) that is ~6x faster for 2.5 % more bytes (1.6 vs 1.5627 b/w on
+BitNet-2B). The dot is also verified against the dense product (rel 5.6e-06,
+float order only). For tokens/s, B243 is the format; T3 stays the storage one.
+
 ## Honest limits
 
 - No speed claim: the implementation is scalar and single-threaded, and this

@@ -26,8 +26,11 @@ llama.cpp / ggml.
   (1.6875 b/w) and 1.26-1.28x than the native 2-bit storage, roundtrip
   bit-exact. A fused decode+dot GEMV (`xeno_t3_gemv`) multiplies straight from
   the compressed stream without materialising the weights: bit-exact against
-  decode-then-dot, 1.53x faster on the runner. Design, entropy measurements and
-  limits: [`docs/TERNARY_ENTROPY_CODEC.md`](docs/TERNARY_ENTROPY_CODEC.md).
+  decode-then-dot, 1.53x faster on the runner. The speed counterpart for
+  inference is [`xeno_b243.c`](xeno_b243.c): fixed-rate 5 trits/byte (1.6 b/w)
+  with an exact AVX2 dot - 4378 Mw/s on the runner, ~6x the T3 GEMV for 2.5 %
+  more bytes. Design, entropy measurements and limits:
+  [`docs/TERNARY_ENTROPY_CODEC.md`](docs/TERNARY_ENTROPY_CODEC.md).
 - **llama.cpp patch: not applied.** llama.cpp is not vendored here, so the type
   is not registered in `ggml`; the header mirrors the ggml contract (block size,
   type size, dequantize, vec_dot) so it can be dropped into a type table.
