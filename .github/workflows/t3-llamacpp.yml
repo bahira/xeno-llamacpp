@@ -18,7 +18,7 @@ permissions:
   contents: write
 
 env:
-  LLAMACPP_REV: 1579b02
+  LLAMACPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
   MODEL_GGUF: qwen2.5-0.5b-instruct-fp16.gguf
   MODEL_URL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-fp16.gguf
 
