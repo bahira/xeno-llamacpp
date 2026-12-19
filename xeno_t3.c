@@ -338,6 +338,8 @@ int xeno_t3_gemv(const uint8_t *in, size_t in_len, const t3_index *idx, size_t b
 
 /* ------------------------------- self-test ------------------------------- */
 
+#ifndef XENO_T3_NO_MAIN
+
 static uint32_t rng = 12345u;
 static uint32_t next_u32(void) {
     rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
@@ -533,3 +535,5 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: %s [pack|unpack in out | bench]\n", argv[0]);
     return 2;
 }
+
+#endif /* XENO_T3_NO_MAIN */

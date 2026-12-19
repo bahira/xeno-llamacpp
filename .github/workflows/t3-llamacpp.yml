@@ -1,0 +1,106 @@
+# T3-in-llama.cpp: builds llama.cpp with the XENO-T3 hook and measures perplexity
+# with and without it, so every number comes from a runner log (the dev laptop is noisy).
+# The patch and the hook are the repo files - this workflow never carries its own copy.
+name: t3-llamacpp
+
+on:
+  push:
+    branches: [main]
+    paths: ['xeno_t3.c', 'integrations/llama.cpp-t3/**', '.github/workflows/t3-llamacpp.yml']
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Commit the logs back into the repo'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  LLAMACPP_REV: 1579b02
+  MODEL_GGUF: qwen2.5-0.5b-instruct-fp16.gguf
+  MODEL_URL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-fp16.gguf
+
+jobs:
+  t3-llamacpp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Clone llama.cpp at the pinned revision
+        run: |
+          git init /tmp/llama.cpp
+          cd /tmp/llama.cpp
+          git remote add origin https://github.com/ggml-org/llama.cpp
+          git fetch --depth 1 origin $LLAMACPP_REV
+          git checkout FETCH_HEAD
+          git rev-parse --short HEAD
+      - name: Apply the XENO-T3 hook
+        run: |
+          cp xeno_t3.c /tmp/llama.cpp/ggml/src/ggml-cpu/
+          cp integrations/llama.cpp-t3/xeno_t3_ggml_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
+          cd /tmp/llama.cpp
+          git apply "$GITHUB_WORKSPACE/integrations/llama.cpp-t3/xeno_t3_ggml.patch"
+      - name: Build (llama-cli, llama-perplexity, llama-quantize, llama-bench)
+        run: |
+          cd /tmp/llama.cpp
+          cmake -B build -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
+          cmake --build build -j "$(nproc)" --target llama-cli llama-perplexity llama-quantize llama-bench
+      - name: Get the model (cached)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/xeno-models
+          key: xeno-model-${{ env.MODEL_GGUF }}
+      - name: Download and quantize to TQ1_0
+        run: |
+          mkdir -p ~/.cache/xeno-models "$GITHUB_WORKSPACE/t3-results"
+          [ -f ~/.cache/xeno-models/$MODEL_GGUF ] || curl -fL --retry 3 -o ~/.cache/xeno-models/$MODEL_GGUF "$MODEL_URL"
+          /tmp/llama.cpp/build/bin/llama-quantize ~/.cache/xeno-models/$MODEL_GGUF ~/.cache/xeno-models/qwen05-tq1_0.gguf TQ1_0 2>&1 | tail -3
+      - name: Perplexity without XENO-T3
+        run: |
+          /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/ppl-stock.log" | tail -3
+      - name: Perplexity with XENO-T3
+        run: |
+          XENO_T3=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/ppl-xeno-t3.log" | tail -5
+      - name: Tokens/s without XENO-T3 (bounded: short pp/tg, 1 repeat)
+        run: |
+          /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -p 16 -n 8 -r 1 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-stock.log"
+      - name: Tokens/s with XENO-T3
+        run: |
+          XENO_T3=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -p 16 -n 8 -r 1 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-t3.log"
+      - name: Summary (the comparable lines)
+        run: |
+          {
+            echo '## T3 in llama.cpp - runner output'
+            echo '```'
+            grep -hE '^\[1\]|Final estimate|\[XENO-T3\]' t3-results/ppl-stock.log t3-results/ppl-xeno-t3.log
+            echo '--- llama-bench (pp16 / tg8, 1 repeat) ---'
+            cat t3-results/bench-stock.log t3-results/bench-xeno-t3.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3-llamacpp-${{ github.run_id }}
+          path: t3-results/
+          retention-days: 90
+      - name: Commit logs back (manual trigger only)
+        if: github.event_name == 'workflow_dispatch' && inputs.commit
+        run: |
+          git config user.name "xeno-bench-bot"
+          git config user.email "bench-bot@users.noreply.github.com"
+          mkdir -p docs/goal/t3-llamacpp-ci
+          for f in t3-results/*.log; do
+            cp "$f" "docs/goal/t3-llamacpp-ci/run-${GITHUB_RUN_ID}-$(basename "$f")"
+          done
+          git add docs/goal/t3-llamacpp-ci
+          git commit -m "bench: T3-in-llama.cpp logs from run ${GITHUB_RUN_ID} [skip ci]" || exit 0
+          git pull --rebase --autostash origin main
+          git push origin main
