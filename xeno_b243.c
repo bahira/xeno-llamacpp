@@ -202,6 +202,74 @@ void xeno_b243_gemv4(const uint8_t *in, const float *act, size_t n, float out[4]
 #endif
 }
 
+/* --- int8 activation path: q8 per 32-plane, exact integer products --- */
+
+/* Quantize an activation to int8 per 256-block (the q8_K convention):
+ * q = round(x / d), d = max|x|/127. Requires n % 256 == 0. */
+void xeno_b243_quant_act(const float *act, size_t n, int8_t *q8, float *d8) {
+    for (size_t g = 0; g < n; g += 256) {
+        float mx = 0;
+        for (size_t i = 0; i < 256; i++) { float a = fabsf(act[g + i]); if (a > mx) mx = a; }
+        float d = mx / 127.0f;
+        d8[g / 256] = d;
+        for (size_t i = 0; i < 256; i++)
+            q8[g + i] = (int8_t)(d > 0 ? lrintf(act[g + i] / d) : 0);
+    }
+}
+
+/* Reference: per plane, d8[plane] * sum(val_i * q_i), val = digit - 1, in int64. */
+float xeno_b243_dotq8(const uint8_t *in, const int8_t *q8, const float *d8, size_t n) {
+    uint8_t trits[B243_GROUP];
+    float acc = 0;
+    for (size_t g = 0; g < n; g += B243_GROUP) {
+        xeno_b243_unpack(in + (g / B243_GROUP) * 32, B243_GROUP, trits);
+        for (uint32_t p = 0; p < 5; p++) {
+            int64_t s = 0;
+            for (uint32_t i = 0; i < 32; i++) s += ((int)trits[p * 32 + i] - 1) * (int)q8[g + p * 32 + i];
+            acc += (float)s * d8[(g / 32 + p) / 8];
+        }
+    }
+    return acc;
+}
+
+/* AVX2: digits in 16-bit lanes x q8 widened to 16-bit, madd to int32; one
+ * horizontal reduction per 256-weight scale block (8 planes never straddle). */
+float xeno_b243_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8, size_t n) {
+#if defined(__AVX2__)
+    __m256i acci = _mm256_setzero_si256();
+    float accf = 0.0f;
+    uint32_t plane = 0;
+    for (size_t g = 0; g < n; g += B243_GROUP) {
+        const __m256i b = _mm256_loadu_si256((const __m256i *)(in + (g / B243_GROUP) * 32));
+        const __m256i lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b));
+        const __m256i hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(b, 1));
+        for (uint32_t nd = 0; nd < 5; nd++, plane++) {
+            if (plane % 8 == 0) { /* flush the finished scale block */
+                __m128i h = _mm_add_epi32(_mm256_castsi256_si128(acci), _mm256_extracti128_si256(acci, 1));
+                h = _mm_add_epi32(h, _mm_shuffle_epi32(h, _MM_SHUFFLE(1, 0, 3, 2)));
+                h = _mm_add_epi32(h, _mm_shuffle_epi32(h, _MM_SHUFFLE(2, 3, 0, 1)));
+                if (plane) accf += (float)_mm_cvtsi128_si32(h) * d8[plane / 8 - 1];
+                acci = _mm256_setzero_si256();
+            }
+            const __m256i qv = _mm256_loadu_si256((const __m256i *)(q8 + g + nd * 32));
+            const __m256i ql = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(qv));
+            const __m256i qh = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(qv, 1));
+            acci = _mm256_add_epi32(acci, _mm256_madd_epi16(b243_val(lo, nd), ql));
+            acci = _mm256_add_epi32(acci, _mm256_madd_epi16(b243_val(hi, nd), qh));
+        }
+    }
+    { /* final partial block */
+        __m128i h = _mm_add_epi32(_mm256_castsi256_si128(acci), _mm256_extracti128_si256(acci, 1));
+        h = _mm_add_epi32(h, _mm_shuffle_epi32(h, _MM_SHUFFLE(1, 0, 3, 2)));
+        h = _mm_add_epi32(h, _mm_shuffle_epi32(h, _MM_SHUFFLE(2, 3, 0, 1)));
+        if (plane) accf += (float)_mm_cvtsi128_si32(h) * d8[(plane - 1) / 8]; /* the never-flushed tail */
+    }
+    return accf;
+#else
+    return xeno_b243_dotq8(in, q8, d8, n);
+#endif
+}
+
 /* ------------------------------- self-test ------------------------------- */
 
 static uint32_t rng = 12345u;
@@ -246,7 +314,18 @@ static int selftest(void) {
     double rel = fabs((double)avx - ref) / (fabs(ref) + 1e-30);
     printf("dot scalar %.6f | avx2 %.6f | rel %.3e %s\n", ref, avx, rel, rel < 1e-5 ? "OK" : "FAIL");
     if (!(rel < 1e-5)) fails++;
-    /* 2- and 4-row GEMV against the same activation */
+    /* int8 activation path: quantize once, both paths must agree */
+    {
+        int8_t *q8 = malloc(n);
+        float *d8 = malloc((n / 32) * sizeof(float));
+        xeno_b243_quant_act(act, n, q8, d8);
+        float rq = xeno_b243_dotq8(pk, q8, d8, n);
+        float aq = xeno_b243_dotq8_avx2(pk, q8, d8, n);
+        double relq = fabs((double)aq - rq) / (fabs(rq) + 1e-30);
+        printf("dotq8 ref %.6f | avx2 %.6f | rel %.3e %s\n", rq, aq, relq, relq < 1e-5 ? "OK" : "FAIL");
+        if (!(relq < 1e-5)) fails++;
+        free(q8); free(d8);
+    }
     {
         uint8_t *pkm = malloc(4 * n / 5 + 64);
         for (int r = 0; r < 4; r++) memcpy(pkm + (size_t)r * n / 5, pk, n / 5); /* the same row 4x */
@@ -291,8 +370,11 @@ static int bench(void) {
     size_t len = xeno_b243_pack(t, n, pk);
     uint8_t *pk2 = malloc(4 * n / 5 + 64);
     for (int r = 0; r < 4; r++) memcpy(pk2 + (size_t)r * n / 5, pk, n / 5);
-    double best_s = 1e9, best_a = 1e9, best_g = 1e9, best_g4 = 1e9;
-    float rs = 0, ra = 0, ro[2] = {0, 0}, ro4[4] = {0, 0, 0, 0};
+    double best_s = 1e9, best_a = 1e9, best_g = 1e9, best_g4 = 1e9, best_q = 1e9;
+    float rs = 0, ra = 0, ro[2] = {0, 0}, ro4[4] = {0, 0, 0, 0}, rq = 0;
+    int8_t *q8 = malloc(n);
+    float *d8 = malloc((n / 256) * sizeof(float));
+    xeno_b243_quant_act(act, n, q8, d8);
     for (int r = 0; r < 3; r++) {
         double t0 = now_cpu();
         rs = xeno_b243_dot(pk, act, n);
@@ -310,6 +392,10 @@ static int bench(void) {
         xeno_b243_gemv4(pk2, act, n, ro4);
         double tg4 = now_cpu() - t0;
         if (tg4 < best_g4) best_g4 = tg4;
+        t0 = now_cpu();
+        rq = xeno_b243_dotq8_avx2(pk, q8, d8, n);
+        double tq = now_cpu() - t0;
+        if (tq < best_q) best_q = tq;
     }
     printf("bench n=%zuM weights, B243 %.4f b/w (%zu B), min of 3:\n", n >> 20, (double)len * 8 / (double)n, len);
     printf("  dot scalar  %6.3f s  %7.1f Mw/s\n", best_s, n / best_s / 1e6);
@@ -319,6 +405,9 @@ static int bench(void) {
            best_g, 2.0 * n / best_g / 1e6, best_a / (best_g / 2), ro[0], ro[1]);
     printf("  gemv4 avx2  %6.3f s  %7.1f Mw/s  (%.2fx the 1-row dot, 4 rows share the act loads)  results %.4f / %.4f\n",
            best_g4, 4.0 * n / best_g4 / 1e6, best_a / (best_g4 / 4), ro4[0], ro4[3]);
+    printf("  dotq8 avx2  %6.3f s  %7.1f Mw/s  (%.2fx the f32 dot)  result %.4f\n",
+           best_q, n / best_q / 1e6, best_a / best_q, rq);
+    free(q8); free(d8);
     free(pk2);
     free(t); free(pk); free(act);
     return 0;
