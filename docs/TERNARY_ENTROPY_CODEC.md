@@ -146,7 +146,20 @@ The 2-row GEMV (`xeno_b243_gemv2`, sharing the activation loads) measured
 **5148.8 Mw/s, 1.62x the 1-row dot** on the runner (run 50547985749; the 1-row
 dot 3169.6 Mw/s there), exactness checked against the scalar reference in the
 self-test. That is the shape real inference uses - many rows against one
-activation - so it is the number that matters for a llama.cpp hook.
+activation - so it is the number that matters for a llama.cpp hook. The 4-row
+kernel (`xeno_b243_gemv4`) is in too (1.58x locally).
+
+### Why there is no B243 llama.cpp hook yet
+
+A B243 group is 160 weights but a TQ1_0 scale covers 256, and the two never
+align (LCM 1280). A lossless hook that applies each 256-block scale exactly
+must therefore keep **5 partial sums per 160-group** (one per 32-wide digit
+plane - plane boundaries are always inside one 256-block, since both are
+32-aligned), which costs a horizontal reduction per plane; or the format must
+move to 1280-weight scale blocks, which changes the quantization and is no
+longer lossless against TQ1_0. The T3 hook does not have this problem (it
+streams symbols and applies the scale every 256 on the symbol counter). This is
+a design decision, not a missing line of code.
 
 ## Honest limits
 
