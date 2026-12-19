@@ -70,11 +70,26 @@ PASS: corrupted payload rejected
 
 `python xeno_gguf.py` with no argument prints its usage/help on stderr and exits non-zero. This is the only Python path exercised here: there is no GGUF model on this machine, so `pack` / `unpack` were not run.
 
+## 4. PPL reproduction (2026-12-19, same machine, MinGW GCC 15.2.0)
+
+`ppl_xeno_q6q8.exe` (mingw build of `ppl_xeno_q6q8.c`, `-O3 -mavx2 -mfma -mbmi2 -Wall -Wextra -Werror`) driven by a local adaptation of `ppl_xeno_q6q8.py` (direct exe, no WSL; the HF cache of Qwen2.5-0.5B-Instruct was repaired by a download). 512 tokens of real paper prose, every `nn.Linear` weight quantized then dequantized back:
+
+```
+last tensor: lut: 120 121 119 118 117 122 116 115 114 113 112 111 123 110 109 0
+cos=0.994534 max|err|=2.0117e-01 n=136134656
+q6: PPL 31.387 -> 706.148  ratio 22.4984x  (169 Linears)
+cos=0.999583 max|err|=2.0117e-01 n=136134656
+q8: PPL 31.387 -> 466.387  ratio 14.8595x  (169 Linears)
+```
+
+- Identical to the README table (31.387 / 706.148 / 466.387): the perplexity blow-up is reproduced exactly, so the README's "not usable for inference" verdict stands.
+- The tensor count differs from the README's description only in wording: 169 `nn.Linear` modules are quantized.
+
 ## Not verified here
 
 - **ASAN/UBSAN in local**: impossible with MinGW - `gcc -fsanitize=address,undefined` fails at link with `cannot find -lasan` and `cannot find -lubsan`. Wired in CI (`.github/workflows/ci.yml`).
 - **CI itself**: not run on GitHub in this milestone (nothing was pushed); only locally validated that the strict build and the test run, and that the YAML parses.
-- **Perplexity of the Q6/Q8 formats** (README: 14.86x / 22.50x vs fp32): not re-measured - no model or tokenizer here.
+- **Perplexity of the Q6/Q8 formats**: re-measured in section 4 (identical to the README).
 - **Lossless GGUF sidecar end-to-end** (README: 994,156,608 B -> 662,913,024 B, 66.68 %, sha256-identical rebuild): not re-run - no GGUF model here.
 - **`xeno_sidecar` real-GGUF mode** (`./xeno_sidecar model.gguf`): not run - no GGUF file here.
 - **Q6 AVX2 dot kernel**: does not exist in the source.
@@ -92,5 +107,5 @@ PASS: corrupted payload rejected
 | Sidecar roundtrip bit-exact + corruption rejected | TRUE (measured) |
 | Strict `-Werror` build of both binaries | TRUE (measured locally, GCC 15.2.0) |
 | ASAN/UBSAN clean | UNVERIFIABLE locally (CI) |
-| Q6/Q8 usable for inference (PPL) | NO per README (15-22x blow-up); not re-measured here |
+| Q6/Q8 usable for inference (PPL) | NO: re-measured 22.4984x (Q6) / 14.8595x (Q8) - section 4 |
 | Lossless GGUF sidecar ratio 66.68 % | UNVERIFIABLE here (no GGUF model) |
