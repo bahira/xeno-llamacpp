@@ -56,6 +56,8 @@ int xeno_t3_index(const uint8_t *in, size_t in_len, t3_index *idx);
 void xeno_t3_index_free(t3_index *idx);
 int xeno_t3_decode_block(const uint8_t *in, size_t in_len, const t3_index *idx,
                          size_t block, uint8_t *out);
+int xeno_t3_gemv(const uint8_t *in, size_t in_len, const t3_index *idx, size_t block,
+                 const float val[T3_NS], const float *act, float *acc);
 
 static void t3_put_u32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
@@ -271,6 +273,69 @@ int xeno_t3_decode_block(const uint8_t *in, size_t in_len, const t3_index *idx,
     return t3_decode_at(in, in_len, idx->blocks[block].hdr_off, out, &bn, &next);
 }
 
+/* Fused decode + dot: every symbol is decoded straight into a register and
+ * multiplied by the activation at the same index - the weights are never
+ * materialised in memory. `acc` is added to. Four per-lane partial sums are
+ * combined in lane order (the same order a two-step decode-then-dot uses), so
+ * the result is bit-identical to the reference. */
+int xeno_t3_gemv(const uint8_t *in, size_t in_len, const t3_index *idx, size_t block,
+                 const float val[T3_NS], const float *act, float *acc) {
+    if (block >= idx->n_blocks) return -10;
+    size_t o = idx->blocks[block].hdr_off;
+    uint32_t bn = idx->blocks[block].n;
+    if (in_len - o < T3_HDR) return -3;
+    o += 4;
+    uint16_t freq[T3_NS];
+    uint32_t cum[T3_NS], sum = 0;
+    for (uint32_t s = 0; s < T3_NS; s++) {
+        freq[s] = (uint16_t)((uint32_t)in[o] | ((uint32_t)in[o + 1] << 8));
+        o += 2;
+        if (freq[s] == 0) return -4;
+        cum[s] = sum;
+        sum += freq[s];
+    }
+    if (sum != T3_L) return -4;
+    uint32_t x[T3_LANES], plen[T3_LANES];
+    for (uint32_t l = 0; l < T3_LANES; l++) { x[l] = t3_get_u32(in + o); o += 4; }
+    for (uint32_t l = 0; l < T3_LANES; l++) { plen[l] = t3_get_u32(in + o); o += 4; }
+    const uint8_t *p[T3_LANES], *end[T3_LANES];
+    uint32_t lut[T3_L];
+    t3_lut(freq, cum, lut);
+    for (uint32_t l = 0; l < T3_LANES; l++) {
+        if (x[l] < T3_L || x[l] >= T3_BL || plen[l] > in_len - o) return -5;
+        p[l] = in + o;
+        end[l] = p[l] + plen[l];
+        o += plen[l];
+    }
+    float part[T3_LANES] = {0, 0, 0, 0};
+    size_t i = 0;
+#define T3_DEC_DOT(l, at) do { \
+    uint32_t slot = x[l] & T3_MASK; \
+    uint32_t e = lut[slot]; \
+    part[l] += val[e & 3u] * act[(at)]; \
+    x[l] = ((e >> 2) & 0xFFFu) * (x[l] >> T3_K) + slot - (e >> 14); \
+    if (x[l] < T3_L) x[l] = (x[l] << 8) | *p[l]++; \
+} while (0)
+    for (; i + T3_LANES <= bn; i += T3_LANES) {
+        T3_DEC_DOT(0, i + 0); T3_DEC_DOT(1, i + 1); T3_DEC_DOT(2, i + 2); T3_DEC_DOT(3, i + 3);
+    }
+    for (; i < bn; i++) {
+        size_t l = i & (T3_LANES - 1);
+        uint32_t slot = x[l] & T3_MASK;
+        uint32_t e = lut[slot];
+        part[l] += val[e & 3u] * act[i];
+        x[l] = ((e >> 2) & 0xFFFu) * (x[l] >> T3_K) + slot - (e >> 14);
+        if (x[l] < T3_L) x[l] = (x[l] << 8) | *p[l]++;
+    }
+#undef T3_DEC_DOT
+    for (uint32_t l = 0; l < T3_LANES; l++) {
+        if (x[l] != T3_L) return -7;
+        if (p[l] != end[l]) return -8;
+        *acc += part[l]; /* lane order: the reference combines the same way */
+    }
+    return 0;
+}
+
 /* ------------------------------- self-test ------------------------------- */
 
 static uint32_t rng = 12345u;
@@ -352,10 +417,13 @@ static int bench(void) {
         double u = (double)next_u32() / 4294967296.0;
         t[i] = (uint8_t)(u < 0.289 ? 0 : u < 0.711 ? 1 : 2);
     }
-    double best_p = 1e9, best_u = 1e9, best_b = 1e9, best_c = 1e9;
+    double best_p = 1e9, best_u = 1e9, best_b = 1e9, best_c = 1e9, best_g = 1e9, best_r = 1e9;
     size_t len = 0;
     uint32_t sink = 0;
     uint8_t *dst = malloc(n / 4);
+    float *act = malloc(T3_BLOCK * sizeof(float));
+    static const float val[T3_NS] = {0.0f, 1.0f, -1.0f, 0.0f};
+    for (size_t i = 0; i < T3_BLOCK; i++) act[i] = (float)((int)(next_u32() % 2001) - 1000) / 1000.0f;
     for (int r = 0; r < 3; r++) {
         double t0 = now_cpu();
         for (int k = 0; k < 64; k++) {
@@ -379,6 +447,24 @@ static int bench(void) {
             if (xeno_t3_decode_block(pk, len, &idx, b, blk) != 0) return 1;
         double tb = now_cpu() - t0;
         if (tb < best_b) best_b = tb;
+        /* fused decode+dot vs decode-to-buffer then dot, bit-exact */
+        t0 = now_cpu();
+        float acc_f = 0;
+        for (size_t b = 0; b < idx.n_blocks; b++)
+            if (xeno_t3_gemv(pk, len, &idx, b, val, act, &acc_f) != 0) return 1;
+        double tg = now_cpu() - t0;
+        if (tg < best_g) best_g = tg;
+        t0 = now_cpu();
+        float acc_r = 0;
+        for (size_t b = 0; b < idx.n_blocks; b++) {
+            if (xeno_t3_decode_block(pk, len, &idx, b, blk) != 0) return 1;
+            float part[T3_LANES] = {0, 0, 0, 0};
+            for (uint32_t i = 0; i < idx.blocks[b].n; i++) part[i & (T3_LANES - 1)] += val[blk[i]] * act[i];
+            for (uint32_t l = 0; l < T3_LANES; l++) acc_r += part[l];
+        }
+        double tr = now_cpu() - t0;
+        if (tr < best_r) best_r = tr;
+        if (acc_f != acc_r) { printf("bench: fused GEMV MISMATCH %a %a\n", (double)acc_f, (double)acc_r); return 1; }
         xeno_t3_index_free(&idx);
     }
     if (memcmp(t, rt, n) != 0) { printf("bench: roundtrip MISMATCH\n"); return 1; }
@@ -390,6 +476,8 @@ static int bench(void) {
     printf("  decode/blk  %6.3f s  %7.1f Msym/s  %6.1f MB/s i2_s  (random access, one 64Ki block at a time)\n",
            best_b, n / best_b / 1e6, n / 4 / best_b / 1e6);
     printf("  T3 stream read at decode: %.1f MB/s\n", (double)len / best_b / 1e6);
+    printf("  gemv fused  %6.3f s  %7.1f Msym/s  vs two-step %6.3f s  (%.2fx)  bit-exact\n",
+           best_g, n / best_g / 1e6, best_r, best_r / best_g);
     printf("  raw read    %6.3f s  %7.1f MB/s i2_s  (baseline, no decode): T3 decode costs %.1fx a raw read\n",
            best_c, (double)n / 4 / best_c / 1e6, best_b / best_c);
     printf("  (checksum %u - the baseline copy is not optimised away)\n", sink);

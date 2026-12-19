@@ -1,0 +1,38 @@
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 172789b..73da717 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -56,6 +56,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/vec.cpp
+         ggml-cpu/ops.h
+         ggml-cpu/ops.cpp
++        ggml-cpu/xeno_ggml_hook.c
++        ggml-cpu/xeno_bf16_v3.c
+         )
+ 
+     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 2dcb345..01e71bb 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1338,6 +1338,8 @@ static void ggml_compute_forward_mul_mat_scale(
+     }
+ }
+ 
++extern int xeno_ggml_try_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++
+ void ggml_compute_forward_mul_mat(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1351,6 +1353,11 @@ void ggml_compute_forward_mul_mat(
+         return;
+     }
+ 
++    if (xeno_ggml_try_mul_mat(params, dst)) {
++        ggml_compute_forward_mul_mat_scale(params, dst);
++        return;
++    }
++
+     // If tiled is supported, it will execute the full op here and we return
+     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
+         ggml_compute_forward_mul_mat_scale(params, dst);
