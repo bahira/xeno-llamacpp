@@ -21,5 +21,6 @@ Quick win first: M1 (small, unblocks M2).
 ## Ledger
 
 - M1 done (2026-12-20): `XENO_B243_NO_MAIN` guard; `gcc -mavx2 -mfma -DXENO_B243_NO_MAIN -c` clean, the normal build still passes its self-test.
-- M2 in progress: hook written (`xeno_b243_ggml_hook.c`), local llama.cpp build running.
+- M2 first run (a11f880, CI 50552986248): the hook engaged but PPL exploded (23M) - a real bug: the int dot works on the q8 activation (`act/d8`), and the scale of the activation was not re-applied. Fixed in d1206cd (weight AND act scale per 256-block).
+- M2 second run: pending in CI after d1206cd.
 - Issues: bahira/xeno-llamacpp#1 (hook), #2 (CI numbers), #3 (docs).
