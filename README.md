@@ -28,12 +28,20 @@ llama.cpp / ggml.
   the compressed stream without materialising the weights: bit-exact against
   decode-then-dot, 1.53x faster on the runner. The speed counterpart for
   inference is [`xeno_b243.c`](xeno_b243.c): fixed-rate 5 trits/byte (1.6 b/w)
-  with an exact AVX2 dot - 4378 Mw/s on the runner, ~6x the T3 GEMV for 2.5 %
-  more bytes. Design, entropy measurements and limits:
+  with an exact AVX2 dot - 22.8-31.5k Mw/s (4-row) and 43.3-60.4k Mw/s
+  (8-row) across runner instances, 5.5-18.5x the f32 dot, for 4 % more bytes
+  than TQ1_0. Design, entropy measurements and limits:
   [`docs/TERNARY_ENTROPY_CODEC.md`](docs/TERNARY_ENTROPY_CODEC.md).
-- **llama.cpp patch: not applied.** llama.cpp is not vendored here, so the type
-  is not registered in `ggml`; the header mirrors the ggml contract (block size,
-  type size, dequantize, vec_dot) so it can be dropped into a type table.
+- **llama.cpp integration: applied and measured in CI.** The patch
+  [`integrations/llama.cpp-t3/xeno_t3_ggml.patch`](integrations/llama.cpp-t3/xeno_t3_ggml.patch)
+  registers the TQ1_0 dispatch hooks; `t3-llamacpp.yml` clones llama.cpp at the
+  pinned revision, applies it, and measures perplexity plus tokens/s with
+  `XENO_T3=1`, `XENO_B243=1` and the softmax variants on real runs. Latest
+  paired numbers are in [`docs/VERIFIED.md`](docs/VERIFIED.md) §8 - B243 keeps
+  PPL parity (mean ~+0.2 % across runs) with pp16 0.95x and tg8 1.14x
+  (run 50566293203). Known negatives there: AVX-512 zext 0.44x, the 8-row
+  kernel loses in the hook, and the SPEAR softmax hook is closed (-2.9 % PPL
+  with `-fa off`, inert under Flash Attention).
 - **CUDA GEMV: not here** (see [xeno-gpu](https://github.com/bahira/xeno-gpu)).
 - The format library is vendored unchanged as
   [`xeno_q6q8.h`](xeno_q6q8.h) (from XENO-2765 `usecases/xeno_q6q8`, SHA-256
@@ -110,9 +118,11 @@ sidecar (66.68%; BF16 payload 66.40%), rebuilt GGUF bit-identical.
 
 - The **Q6/Q8 formats** are lossy: they approximate weights, they are not a
   lossless codec. The **sidecar is lossless** (bit-exact rebuild verified).
-- No llama.cpp patch exists: nothing here changes a real model's runtime. The
-  perplexity above is measured by swapping dequantized weights in PyTorch, not
-  by running llama.cpp, and there is no VRAM comparison against `Q6_K` / `Q8_0`.
+- No llama.cpp patch ships in a llama.cpp release: the integration lives as the
+  patch in `integrations/llama.cpp-t3/` and is only exercised by this repo's CI
+  against the pinned revision. The Q6/Q8 perplexity above is measured by
+  swapping dequantized weights in PyTorch, not by running llama.cpp, and there
+  is no VRAM comparison against `Q6_K` / `Q8_0`.
 - The measured perplexity (15-22x) says these Q6/Q8 designs are not yet usable
   for inference; the lossiness needs to drop before any integration.
 - The sidecar decompresses on load: it saves disk/transfer bytes, it does not
