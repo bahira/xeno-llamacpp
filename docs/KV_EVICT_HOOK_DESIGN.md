@@ -1,8 +1,11 @@
 # KV eviction hook - design, insertion points verified on the pinned revision
 
 Target: llama.cpp `1579b02545274244eb159d204218d8dfab37baf0` (`LLAMACPP_REV`
-in `.github/workflows/t3-llamacpp.yml`). Status: **blocked on measurement** -
-wired only if the fidelity cell `d85+tail` beats `tail` alone (run 50657105574).
+in `.github/workflows/t3-llamacpp.yml`). Status: **criterion failed - NOT WIRED**.
+The combined cell `d85+tail` was measured in run 50657105574: 0.8468 / 0.9231
+at 8x / 4x cosine vs tail 0.8487 / 0.9261 (-0.0019 / -0.0030). It does not
+beat tail alone, so no hook is written for it. Design kept for a future
+policy that is validated online first.
 
 ## What the hook would replace
 
