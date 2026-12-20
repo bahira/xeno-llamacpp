@@ -147,6 +147,7 @@ Run history - every run with PPL parity; the runner instance changes the absolut
 - tg8 is 0.85-1.50x (mean ~1.1x): the kernel wins in isolation but the end-to-end gain is diluted by attention and the non-TQ1_0 tensors.
 - 8 rows win the micro-bench (1.92x the 4-row kernel) yet lose in the hook (0.85x) - the hook is the authority, not the micro-bench.
 - Kernel side (`bench.yml`): 4-row int8 22802.9-31484.3 Mw/s, 8-row 43314.2-60406.7 Mw/s across runner instances - every row doubling ~1.9x, 5.5-18.5x the f32 1-row dot. The B243 self-test (exhaustive over 243 byte values x 5 digits, plus the per-row weights-scale check) passes in CI.
+- AVX-512 negative (run 50570853616, job avx512, Ice Lake runner): the zext 64-lane `gemv8q8_avx512` measured **19211.8 Mw/s = 0.44x the AVX2 gemv8q8** of the same run (43887.8 Mw/s), results bit-identical (selftest cross-check OK) - the zero-extended half wastes lanes and the 512 reduce costs more than doubling buys. Reverted from the hook; the guarded kernel stays in the bench as a measured negative.
 - RAM is **104.09 %** of TQ1_0: f32 scales (0.125 b/w) plus padding to 160-weight groups. TQ1_0 is already near-optimal at fixed rate - B243's case is speed, and its measured end-to-end speed is parity, not a win.
 
 ## Not verified here
