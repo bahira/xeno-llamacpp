@@ -120,6 +120,21 @@ unpacked ...bitnet.xenosidecar -> ...bitnet.rebuilt.gguf: 1,187,801,280 B, sha25
 - PPL differs by 1.3 %: the hook sums the dot in a different order than the stock AVX2 kernel - same model, different float rounding, not bit-exact.
 - Speed verdict: T3 in llama.cpp is 0.036x (pp16) / 0.153x (tg8) of stock - T3 is a storage/transfer format, not an inference one, until the decoder is vectorised.
 
+## 8. XENO-B243 hooked into llama.cpp (CI runs 50556152993 / 50557109306, runner)
+
+`t3-llamacpp.yml` with `XENO_B243=1` (per-plane int sums, the 160/256 scale resolved by 8 planes per block; int8 activation per 256):
+
+| | stock | XENO-T3 | XENO-B243 |
+|---|---:|---:|---:|
+| PPL (run 50557109306) | 7066.6 | 7040.2 | **6853.3** |
+| pp16 (t/s) | 194.49 | 9.50 | 93.86 (0.48x) |
+| tg8 (t/s) | 56.08 | 8.57 | **58.12 (1.04x)** |
+
+- Parity is reached (the PPL differences are float summation order, the same size as T3's).
+- Decode: after pairing the rows (shared q8 activation loads) B243 is at 1.04x of the stock TQ1_0 kernel in this run - a marginal lead, not a stable one: the previous run (50556152993, unpaired rows) gave 0.73x. The runner instances differ up to ~2.7x, so quote the within-run ratios.
+- Prefill stays at ~0.5x: the stock kernel's q8_K path is stronger there.
+- RAM is **104.09 %** of TQ1_0, not a win: f32 scales (0.125 b/w) plus padding to 160-weight groups. TQ1_0 is already near-optimal at fixed rate - B243's case is speed, not size.
+
 ## Not verified here
 
 - **ASAN/UBSAN in local**: impossible with MinGW - `gcc -fsanitize=address,undefined` fails at link with `cannot find -lasan` and `cannot find -lubsan`. Wired in CI (`.github/workflows/ci.yml`).
