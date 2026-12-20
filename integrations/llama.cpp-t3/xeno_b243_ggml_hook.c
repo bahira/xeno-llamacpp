@@ -167,7 +167,7 @@ static void xeno_b243_row_dot4(const xeno_b243_entry_t *e, size_t r,
             const uint32_t blk = p / 8u - 1u;
             for (int i = 0; i < 4; i++) {
                 f[i] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[i], one16)) - bs[blk]) *
-                        d8[blk] * sc[blk];
+                        d8[blk] * sc[(size_t)i * (e->cols / 256u) + blk];
                 acc[i] = _mm256_setzero_si256();
             }
         }
@@ -181,7 +181,7 @@ static void xeno_b243_row_dot4(const xeno_b243_entry_t *e, size_t r,
         const uint32_t blk = (nplanes - 1u) / 8u;
         for (int i = 0; i < 4; i++)
             f[i] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[i], one16)) - bs[blk]) *
-                    d8[blk] * sc[blk];
+                    d8[blk] * sc[(size_t)i * (e->cols / 256u) + blk];
     }
     for (int i = 0; i < 4; i++) out[i] = f[i];
 }
