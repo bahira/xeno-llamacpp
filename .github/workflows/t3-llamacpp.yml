@@ -105,12 +105,18 @@ jobs:
             -p 16 -n 8 -r 3 -t "$(nproc)" -fa off 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-stock-faoff.log"
       - name: Perplexity with XENO-KV aging evict (-fa off, the path where the softmax hook engages)
         run: |
-          XENO_KV_EVICT=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+          XENO_KV_EVICT=1 XENO_KV_EVICT_DEBUG=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" -fa off 2>&1 | grep 'Final estimate' | sed 's/^/[kv -fa off] /' | tee "$GITHUB_WORKSPACE/t3-results/ppl-kv-faoff.log"
       - name: Tokens/s with XENO-KV aging evict (-fa off)
         run: |
-          XENO_KV_EVICT=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+          XENO_KV_EVICT=1 XENO_KV_EVICT_DEBUG=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -p 16 -n 8 -r 3 -t "$(nproc)" -fa off 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-kv-faoff.log"
+      - name: Cache-full perplexity paired (-c 64, eviction must engage)
+        run: |
+          /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -f docs/TERNARY_ENTROPY_CODEC.md -c 64 -t "$(nproc)" -fa off 2>&1 | grep 'Final estimate' | sed 's/^/[stock c64] /'
+          XENO_KV_EVICT=1 XENO_KV_EVICT_DEBUG=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -f docs/TERNARY_ENTROPY_CODEC.md -c 64 -t "$(nproc)" -fa off 2>&1 | grep -E 'Final estimate|XENO-KV' | sed 's/^/[kv c64] /'
       - name: Perplexity with -fa off (the only path where the softmax hook can engage)
         run: |
           /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \

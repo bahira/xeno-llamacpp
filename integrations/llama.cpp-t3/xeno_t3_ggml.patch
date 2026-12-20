@@ -66,9 +66,10 @@ diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
 index 80742ed..de3552f 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -14,6 +14,19 @@
+@@ -14,6 +14,20 @@
  #include <stdexcept>
  #include <unordered_map>
++#include <cstdio>
  
 +struct ggml_compute_params;
 +extern "C" {
@@ -103,7 +104,7 @@ index 80742ed..de3552f 100644
  llama_memory_context_ptr llama_kv_cache::init_batch(
              llama_batch_allocr & balloc,
              uint32_t n_ubatch,
-@@ -760,7 +776,51 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
+@@ -760,7 +776,52 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
  
          auto sinfos = prepare(ubatches);
          if (sinfos.empty()) {
@@ -140,6 +141,7 @@ index 80742ed..de3552f 100644
 +                    if (!any) return false;
 +                    llama_pos p = cells.pos_get((uint32_t) best);
 +                    seq_rm(-1, p, p + 1);
++                    { static int dbg = -1; if (dbg < 0) { const char *ev = getenv("XENO_KV_EVICT_DEBUG"); dbg = (ev && ev[0] == '1'); } if (dbg) fprintf(stderr, "[XENO-KV] evict cell=%d pos=%ld score=%.4f\n", best, (long)p, best_score); }
 +                    return true;
 +                };
 +                int guard = 0;
