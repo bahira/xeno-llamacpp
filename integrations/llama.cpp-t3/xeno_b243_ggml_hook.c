@@ -73,6 +73,8 @@ static void xeno_b243_init(void) {
     const char *b = getenv("XENO_B2");
     g_enabled = ((e && e[0] == '1') || (b && b[0] == '1')) ? 1 : 0;
     g_b2 = (b && b[0] == '1') ? 1 : 0;
+    fprintf(stderr, "[XENO-B243-INIT] enabled=%d b2=%d b243=%s b2=%s\n",
+            g_enabled, g_b2, e ? e : "(unset)", b ? b : "(unset)");
     if (g_enabled) atexit(xeno_b243_report);
 }
 
@@ -172,7 +174,7 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
         int8_t *q8a = (int8_t *)malloc((size_t)batch * cols);
         float *d8a = (float *)malloc((size_t)batch * nblk * sizeof(float));
         int32_t *bsa = (int32_t *)malloc((size_t)batch * nblk * sizeof(int32_t));
-        if (!q8a || !d8a || !bsa) { free(q8a); free(d8a); free(bsa); return 0; }
+        if (!q8a || !d8a || !bsa) { free(q8a); free(d8a); free(bsa); free(q8); free(d8); free(bs); return 0; }
         for (size_t it = 0; it < batch; it++) {
             const float *act = (const float *)((const char *)src1->data + it * src1->nb[1]);
             xeno_b243_quant_act(act, cols, q8a + it * cols, d8a + it * nblk);
@@ -193,9 +195,13 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
                                     nt, otok, out_rows);
             }
             for (; r < r1; r++)
-                out[r] = xeno_b2_dotq8_avx2(e->stream_b2 + r * e->row_bytes_b2, q8a + it * cols,
-                                            d8a + it * nblk, bsa + it * nblk,
-                                            e->scales + r * (e->cols / 256u), cols);
+                for (size_t tt = 0; tt < nt; tt++) {
+                    float *outt = (float *)((char *)dst->data + (it + tt) * dst->nb[1]);
+                    outt[r] = xeno_b2_dotq8_avx2(e->stream_b2 + r * e->row_bytes_b2,
+                                                  q8a + (it + tt) * cols,
+                                                  d8a + (it + tt) * nblk, bsa + (it + tt) * nblk,
+                                                  e->scales + r * (e->cols / 256u), cols);
+                }
             if (debug && it == 0 && r0 < r1) { /* naive: full decode + scaled dense dot */
                 uint8_t *trits = (uint8_t *)malloc(cols);
                 float naive = 0;
@@ -209,6 +215,7 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
             it += nt;
         }
         free(q8a); free(d8a); free(bsa);
+        free(q8); free(d8); free(bs);
         return 1;
     }
     for (size_t it = 0; it < batch; it++) {

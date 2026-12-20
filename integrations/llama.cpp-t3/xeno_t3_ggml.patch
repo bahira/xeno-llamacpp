@@ -21,8 +21,8 @@ index 56943f0..472ef64 100644
 +            return;
 +        }
 +    }
-+    // XENO-B243: serve TQ1_0 weights from a fixed-rate SIMD stream (XENO_B243=1)
-+    if (src0->type == GGML_TYPE_TQ1_0 && getenv("XENO_B243")) {
++    // XENO-B243/B2: serve TQ1_0 weights from a packed stream (XENO_B243=1 or XENO_B2=1)
++    if (src0->type == GGML_TYPE_TQ1_0 && (getenv("XENO_B243") || getenv("XENO_B2"))) {
 +        if (xeno_b243_mul_mat(params, dst)) {
 +            return;
 +        }
