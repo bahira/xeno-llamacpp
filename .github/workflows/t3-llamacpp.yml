@@ -123,6 +123,10 @@ jobs:
             -p 4096 -n 8 -r 1 -t "$(nproc)" -fa off 2>&1 | grep -E 'pp|tg' | sed 's/^/[stock ovf] /'
           XENO_KV_EVICT=1 XENO_KV_EVICT_DEBUG=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -p 4096 -n 8 -r 1 -t "$(nproc)" -fa off 2>&1 | grep -E 'pp|tg|XENO-KV' | sed 's/^/[kv ovf] /'
+      - name: Long decode overflow paired (llama-cli -c 128 -n 300)
+        run: |
+          /tmp/llama.cpp/build/bin/llama-cli -m ~/.cache/xeno-models/qwen05-tq1_0.gguf -c 128 -n 300 -t "$(nproc)" -fa off --temp 0 --prompt "hi" 2>&1 | grep -E 'error|failed|Final' | head -5 | sed 's/^/[stock long] /'
+          XENO_KV_EVICT=1 XENO_KV_EVICT_DEBUG=1 /tmp/llama.cpp/build/bin/llama-cli -m ~/.cache/xeno-models/qwen05-tq1_0.gguf -c 128 -n 300 -t "$(nproc)" -fa off --temp 0 --prompt "hi" 2>&1 | grep -E 'error|failed|Final|XENO-KV' | head -8 | sed 's/^/[kv long] /'
       - name: Perplexity with -fa off (the only path where the softmax hook can engage)
         run: |
           /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
