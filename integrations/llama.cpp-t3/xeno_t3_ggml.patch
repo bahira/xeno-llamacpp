@@ -185,10 +185,11 @@ index 80742ed..de3552f 100644
      return res;
  }
  
-@@ -889,6 +961,30 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+@@ -889,6 +961,31 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
      }
  
      if (do_shift) {
++        { static int dbg4 = -1; if (dbg4 < 0) { const char *ev = getenv("XENO_KV_EVICT_DEBUG"); dbg4 = (ev && ev[0] == 49); } if (dbg4) fprintf(stderr, "[XENO-KV] shift-entry do_shift=%d engaged=%d stream=%u\n", (int)do_shift, xeno_kv_aging_engaged(), (unsigned)n_stream); }
 +        if (getenv("XENO_KV_EVICT") && xeno_kv_aging_engaged() && n_stream == 1) {
 +            /* XENO-KV aging eviction: drop the lowest-scored resident unpinned cell,
 +             * keep positions untouched, skip the K-shift graph entirely. */
