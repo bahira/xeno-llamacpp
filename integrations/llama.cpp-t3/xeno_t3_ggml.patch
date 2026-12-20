@@ -104,11 +104,12 @@ index 80742ed..de3552f 100644
  llama_memory_context_ptr llama_kv_cache::init_batch(
              llama_batch_allocr & balloc,
              uint32_t n_ubatch,
-@@ -760,7 +776,52 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
+@@ -760,7 +776,53 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
  
          auto sinfos = prepare(ubatches);
          if (sinfos.empty()) {
 -            break;
++            { static int dbg2 = -1; if (dbg2 < 0) { const char *ev = getenv("XENO_KV_EVICT_DEBUG"); dbg2 = (ev && ev[0] == 49); } if (dbg2) fprintf(stderr, "[XENO-KV] prepare-empty evict=%d engaged=%d stream=%d\n", !!getenv("XENO_KV_EVICT"), xeno_kv_aging_engaged(), (int)n_stream); }
 +            if (getenv("XENO_KV_EVICT") && xeno_kv_aging_engaged() && n_stream == 1) {
 +                uint32_t tot = 0;
 +                for (auto & u : ubatches) tot += u.n_tokens;
