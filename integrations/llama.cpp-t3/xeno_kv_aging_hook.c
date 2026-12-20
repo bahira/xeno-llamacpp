@@ -100,7 +100,6 @@ float xeno_kv_aging_get(int cell) {
 void xeno_kv_aging_accum(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     if (!kv_on()) return;
     if (dst->type != GGML_TYPE_F32) return;
-    if (dst->src[2] != NULL) return;             /* sinks correction: skip */
     if (dst->nb[0] != 4) return;
     if (xeno_kv_n_cells > 0 && dst->ne[0] > xeno_kv_n_cells) return; /* not attention */
     ggml_barrier(params->threadpool);
