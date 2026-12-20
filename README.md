@@ -30,18 +30,29 @@ llama.cpp / ggml.
   inference is [`xeno_b243.c`](xeno_b243.c): fixed-rate 5 trits/byte (1.6 b/w)
   with an exact AVX2 dot - 22.8-31.5k Mw/s (4-row) and 43.3-60.4k Mw/s
   (8-row) across runner instances, 5.5-18.5x the f32 dot, for 4 % more bytes
-  than TQ1_0. Design, entropy measurements and limits:
+  than TQ1_0. The B2 kernels (2 bits/trit, shift-and-mask digits, 4 rows x 2
+  tokens sharing weight loads) are in the same file: bench run `50662735205`
+  dotq8 `1.41x`, gemv4q8 `1.62x`, gemv4x2q8 `2.44x` per weight-token vs B243,
+  selftest PASS on the runner. Design, entropy measurements and limits:
   [`docs/TERNARY_ENTROPY_CODEC.md`](docs/TERNARY_ENTROPY_CODEC.md).
 - **llama.cpp integration: applied and measured in CI.** The patch
   [`integrations/llama.cpp-t3/xeno_t3_ggml.patch`](integrations/llama.cpp-t3/xeno_t3_ggml.patch)
   registers the TQ1_0 dispatch hooks; `t3-llamacpp.yml` clones llama.cpp at the
   pinned revision, applies it, and measures perplexity plus tokens/s with
-  `XENO_T3=1`, `XENO_B243=1` and the softmax variants on real runs. Latest
-  paired numbers are in [`docs/VERIFIED.md`](docs/VERIFIED.md) §8 - B243 keeps
-  PPL parity (mean ~+0.2 % across runs) with pp16 0.95x and tg8 1.14x
-  (run 50566293203). Known negatives there: AVX-512 zext 0.44x, the 8-row
-  kernel loses in the hook, and the SPEAR softmax hook is closed (-2.9 % PPL
-  with `-fa off`, inert under Flash Attention).
+  `XENO_T3=1`, `XENO_B243=1`, `XENO_B2=1` and the softmax variants on real runs.
+  Latest paired numbers are in [`docs/VERIFIED.md`](docs/VERIFIED.md) §8 - B243
+  keeps PPL parity (mean ~+0.2 % across runs) with pp16 0.95x and tg8 1.14x
+  (run 50566293203). **B2 (2 bits/trit, `XENO_B2=1`) is the speed counterpart**:
+  rerun `50665358257` paired same runner pp16 `336.58 ± 4.02` = **1.284x stock**
+  (`262.08 ± 15.43`) and tg8 `92.38 ± 1.69` = **1.522x stock** (`60.71 ± 2.67`),
+  beating same-run B243 at both; PPL `5335.9548` bit-identical to B243; RAM
+  `125.93%` of TQ1_0; batch kernel reuses each weight chunk across 2 tokens
+  (prefill) and digits are shift-and-mask instead of the mul3 chain. First run
+  `50662734908` was invalid (dispatch gate `XENO_B243` only) - fixed in
+  `d36965d`, corrected on [#89](https://github.com/bahira/xeno/issues/89).
+  Known negatives: AVX-512 zext 0.44x, the 8-row kernel loses in the hook, and
+  the SPEAR softmax hook is closed (-2.9 % PPL with `-fa off`, inert under Flash
+  Attention).
 - **CUDA GEMV: not here** (see [xeno-gpu](https://github.com/bahira/xeno-gpu)).
 - The format library is vendored unchanged as
   [`xeno_q6q8.h`](xeno_q6q8.h) (from XENO-2765 `usecases/xeno_q6q8`, SHA-256
