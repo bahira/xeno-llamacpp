@@ -67,14 +67,14 @@ jobs:
         run: |
           XENO_T3=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/ppl-xeno-t3.log" | tail -5
-      - name: 'Tokens/s without XENO-T3 (bounded: short pp/tg, 1 repeat)'
+      - name: 'Tokens/s without XENO-T3 (bounded: short pp/tg, 3 repeats, llama-bench reports avg +/- std)'
         run: |
           /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
-            -p 16 -n 8 -r 1 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-stock.log"
+            -p 16 -n 8 -r 3 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-stock.log"
       - name: Tokens/s with XENO-T3
         run: |
           XENO_T3=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
-            -p 16 -n 8 -r 1 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-t3.log"
+            -p 16 -n 8 -r 3 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-t3.log"
       - name: Perplexity with XENO-B243
         run: |
           XENO_B243=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
@@ -82,14 +82,14 @@ jobs:
       - name: Tokens/s with XENO-B243
         run: |
           XENO_B243=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
-            -p 16 -n 8 -r 1 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-b243.log"
+            -p 16 -n 8 -r 3 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-b243.log"
       - name: Summary (the comparable lines)
         run: |
           {
             echo '## T3 in llama.cpp - runner output'
             echo '```'
             grep -hE '^\[1\]|Final estimate|\[XENO-T3\]|\[XENO-B243\]' t3-results/ppl-stock.log t3-results/ppl-xeno-t3.log t3-results/ppl-xeno-b243.log
-            echo '--- llama-bench (pp16 / tg8, 1 repeat) ---'
+            echo '--- llama-bench (pp16 / tg8, 3 repeats) ---'
             cat t3-results/bench-stock.log t3-results/bench-xeno-t3.log t3-results/bench-xeno-b243.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

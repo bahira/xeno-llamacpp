@@ -160,11 +160,11 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
         xeno_b243_quant_act(act, cols, q8, d8);
         xeno_b243_block_sums(q8, cols, bs);
         size_t r = r0;
-        for (; r + 7 < r1; r += 8) {
-            float o8[8];
-            xeno_b243_gemv8q8(e->stream + r * e->row_bytes, e->row_bytes, q8, d8, bs,
-                              e->scales + r * (e->cols / 256u), e->cols, o8);
-            for (int i = 0; i < 8; i++) out[r + i] = o8[i];
+        for (; r + 3 < r1; r += 4) {
+            float o4[4];
+            xeno_b243_gemv4q8(e->stream + r * e->row_bytes, e->row_bytes, q8, d8, bs,
+                              e->scales + r * (e->cols / 256u), e->cols, o4);
+            for (int i = 0; i < 4; i++) out[r + i] = o4[i];
         }
         for (; r < r1; r++)
             out[r] = xeno_b243_dotq8_avx2(e->stream + r * e->row_bytes, q8, d8, bs,
