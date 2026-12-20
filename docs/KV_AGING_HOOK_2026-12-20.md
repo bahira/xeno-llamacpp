@@ -101,8 +101,18 @@ sum, so no row of the softmax output is read before its writer finished.
 
 ## Status
 
-PENDING CI (not run: no push, runner only). Residual risks: aging step decays per
-prepare/ubatch batch (prefill ubatch >1 token decays gamma^n_tokens at once
-instead of per query); eviction count is found by retry loop (one cell at a
-time); MoE/multi-stream models not wired (branch disabled); spear+evict combo
-falls back to default shift.
+BLOCKED - ENGAGEMENT UNPROVEN (7 CI runs 50673944535..50690295783, all success,
+zero [XENO-KV] evict/shift prints, PPL bit-identical stock in every paired step).
+Diagnosis chain: (1) init_batch retry never sees prepare() empty (zero
+prepare-empty prints even -p4096 overflow); (2) update() do_shift never true
+(zero shift-entry prints even long decode -c128 -n300); (3) accumulator DOES
+dispatch and engaged=1 (1520 accum engaged lines, attention ne00=256=n_cells
+src2=nil in run 50690295783) - so the softmax observer side works; the overflow
+path in llama.cpp 1579b02 for these workloads evicts silently elsewhere (no
+ERROR/failed lines even at -c128 -n300, grep -i). Hook code wired per
+docs/KV_EVICT_HOOK_DESIGN.md insertion points as verified, but the full-cache
+trigger point was not found in 7 runs; parked until a cache-full workload with a
+visible fallback (K-shift graph or find_slot ERROR) is identified. Residual
+risks from review stand (lumped decay per ubatch, w unaged intra-batch,
+one-cell retry O(cells), MoE/multi-stream disabled). Eviction count found by retry loop (one cell at a
+time); spear+evict combo falls back to default shift.
