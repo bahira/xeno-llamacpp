@@ -34,6 +34,7 @@ jobs:
         run: |
           mkdir -p bench-results
           ./xeno_t3 | tee "bench-results/t3-selftest-${GITHUB_RUN_ID}.log"
+          ./xeno_b243 | tee "bench-results/b243-selftest-${GITHUB_RUN_ID}.log"
       - name: 'Bench (3 repeats: the spread is part of the data)'
         run: |
           for r in 1 2 3; do
