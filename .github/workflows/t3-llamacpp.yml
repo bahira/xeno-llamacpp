@@ -41,7 +41,7 @@ jobs:
       - name: Apply the XENO hooks (T3 + B243)
         run: |
           cp xeno_t3.c xeno_b243.c /tmp/llama.cpp/ggml/src/ggml-cpu/
-          cp integrations/llama.cpp-t3/xeno_t3_ggml_hook.c integrations/llama.cpp-t3/xeno_b243_ggml_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
+          cp integrations/llama.cpp-t3/xeno_t3_ggml_hook.c integrations/llama.cpp-t3/xeno_b243_ggml_hook.c integrations/llama.cpp-t3/xeno_spear_softmax_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
           cd /tmp/llama.cpp
           git apply "$GITHUB_WORKSPACE/integrations/llama.cpp-t3/xeno_t3_ggml.patch"
       - name: Build (llama-cli, llama-perplexity, llama-quantize, llama-bench)
@@ -83,6 +83,14 @@ jobs:
         run: |
           XENO_B243=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -p 16 -n 8 -r 3 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-b243.log"
+      - name: Perplexity with XENO-SPEAR softmax (Pareto prec slot)
+        run: |
+          XENO_SPEAR_SOFTMAX=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/ppl-xeno-spear.log" | tail -3
+      - name: Tokens/s with XENO-SPEAR softmax
+        run: |
+          XENO_SPEAR_SOFTMAX=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -p 16 -n 8 -r 3 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-spear.log"
       - name: Summary (the comparable lines)
         run: |
           {

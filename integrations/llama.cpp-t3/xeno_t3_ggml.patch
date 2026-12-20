@@ -44,3 +44,25 @@ index 172789b..4de0751 100644
          ggml-cpu/repack.cpp
          ggml-cpu/repack.h
          ggml-cpu/hbm.cpp
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2094,4 +2094,10 @@ static void ggml_compute_forward(
+         case GGML_OP_SOFT_MAX:
+             {
+                int xeno_spear_softmax(struct ggml_tensor * tensor);
+                if (getenv('XENO_SPEAR_SOFTMAX') && xeno_spear_softmax(tensor)) {
+                    return;
+                }
+                 ggml_compute_forward_soft_max(params, tensor);
+             } break;
+
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -31,6 +31,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+     list (APPEND GGML_CPU_SOURCES
+         ggml-cpu/ggml-cpu.c
+         ggml-cpu/ggml-cpu.cpp
++        ggml-cpu/xeno_spear_softmax_hook.c
+         ggml-cpu/repack.cpp
