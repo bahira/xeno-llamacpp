@@ -55,9 +55,9 @@ diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
              } break;
          case GGML_OP_SOFT_MAX:
              {
-+                int xeno_spear_softmax(struct ggml_tensor * tensor);
++                int xeno_spear_softmax(const struct ggml_compute_params * params, struct ggml_tensor * tensor);
 +                // XENO-SPEAR softmax: libm-free Pareto exp slots (XENO_SPEAR_SOFTMAX=1)
-+                if (getenv("XENO_SPEAR_SOFTMAX") && xeno_spear_softmax(tensor)) {
++                if (getenv("XENO_SPEAR_SOFTMAX") && xeno_spear_softmax(params, tensor)) {
 +                    return;
 +                }
                  ggml_compute_forward_soft_max(params, tensor);

@@ -149,6 +149,7 @@ Run history - every run with PPL parity; the runner instance changes the absolut
 - Kernel side (`bench.yml`): 4-row int8 22802.9-31484.3 Mw/s, 8-row 43314.2-60406.7 Mw/s across runner instances - every row doubling ~1.9x, 5.5-18.5x the f32 1-row dot. The B243 self-test (exhaustive over 243 byte values x 5 digits, plus the per-row weights-scale check) passes in CI.
 - AVX-512 negative (run 50570853616, job avx512, Ice Lake runner): the zext 64-lane `gemv8q8_avx512` measured **19211.8 Mw/s = 0.44x the AVX2 gemv8q8** of the same run (43887.8 Mw/s), results bit-identical (selftest cross-check OK) - the zero-extended half wastes lanes and the 512 reduce costs more than doubling buys. Reverted from the hook; the guarded kernel stays in the bench as a measured negative.
 - RAM is **104.09 %** of TQ1_0: f32 scales (0.125 b/w) plus padding to 160-weight groups. TQ1_0 is already near-optimal at fixed rate - B243's case is speed, and its measured end-to-end speed is parity, not a win.
+- SPEAR softmax hook (run 50572937927): PPL with `XENO_SPEAR_SOFTMAX=1` is **identical to stock** (5273.5090 both) - the hook only accepted unmasked softmax and every attention softmax in llama.cpp is `ggml_soft_max_ext` with a mask (`src1 != NULL`), so it never engaged; the bench deltas (pp16 196.20 vs 169.89) are runner noise (stock std ±38.98). Rewritten to mirror the stock indexing (F32/F16 mask, scale, per-thread row striding - also fixing a latent all-threads-write race on the unmasked MoE routing softmax); re-measurement pending.
 
 ## Not verified here
 

@@ -4,7 +4,9 @@
  * Prec-Slot: (1 + t + t^2/2 + t^3/6)^(-8), t = -x/8, MSE 8.182e-9, monotone -> 0 OOD safe.
  * Fast-Slot: (1 - 0.24103x + 0.04144x^2)^(-4) >= exp(x) on [-28,0], 0 violations / 10001 -
  *           an upper bound, NOT bit-exact: use Prec for PPL runs (XENO_SPEAR_SOFTMAX_SLOT=prec|fast).
- * The dot order and the max-subtract stay stock; only exp changes, so logits agree up to float order.
+ * Mirrors the stock ggml_compute_forward_soft_max_f32 indexing (mask broadcast, scale,
+ * per-thread row striding); bails out (returns 0) on alibi (max_bias>0), sinks, or a
+ * non-contiguous first dim, so the stock path handles those.
  */
 #include "ggml-cpu-impl.h"
 #include <math.h>
@@ -37,28 +39,63 @@ static inline float pareto_fast(float v) {
     return r2 * r2;
 }
 
-/* rows x dim softmax, f32, no mask (falls back to stock otherwise) */
-int xeno_spear_softmax(struct ggml_tensor *dst) {
-    const struct ggml_tensor *src = dst->src[0];
-    if (dst->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32) return 0;
-    if (dst->src[1] != NULL) return 0; /* masked softmax: stock path */
-    if (src->ne[2] != 1 || src->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) return 0;
-    const size_t dim = (size_t)src->ne[0], rows = (size_t)src->ne[1];
-    if (dst->nb[0] != 4 || src->nb[0] != 4) return 0;
+/* rows x dim softmax, f32, mask src1 (F32/F16) broadcast like the stock path */
+int xeno_spear_softmax(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * src2 = dst->src[2];
+    if (dst->type != GGML_TYPE_F32 || src0->type != GGML_TYPE_F32) return 0;
+    if (src2 != NULL) return 0;                      /* attention sinks: stock path */
+    if (dst->nb[0] != 4 || src0->nb[0] != 4) return 0;
+    if (src1 && src1->nb[0] != (src1->type == GGML_TYPE_F16 ? 2 : 4)) return 0;
+    if (src1 && (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16)) return 0;
+
+    float scale = 1.0f, max_bias = 0.0f;
+    memcpy(&scale,    (float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (float *) dst->op_params + 1, sizeof(float));
+    if (max_bias > 0.0f) return 0;                   /* alibi: stock path */
+
+    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1], ne02 = src0->ne[2], ne03 = src0->ne[3];
+    const int64_t nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
+    const int64_t nb1 = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
+    const int64_t nb11 = src1 ? src1->nb[1] : 1, nb12 = src1 ? src1->nb[2] : 1, nb13 = src1 ? src1->nb[3] : 1;
+    const int64_t ne12 = src1 ? src1->ne[2] : 1, ne13 = src1 ? src1->ne[3] : 1;
+    if (src1 && (src1->ne[0] != ne00 || src1->ne[1] != ne01)) return 0;
+
+    const int ith = params->ith, nth = params->nth;
     const int prec = slot_prec();
-    for (size_t r = 0; r < rows; r++) {
-        const float *x = (const float *)((const char *)src->data + r * src->nb[1]);
-        float *y = (float *)((char *)dst->data + r * dst->nb[1]);
-        float mx = x[0];
-        for (size_t i = 1; i < dim; i++) if (x[i] > mx) mx = x[i];
-        double sum = 0;
-        for (size_t i = 0; i < dim; i++) {
-            float e = prec ? pareto_prec(x[i] - mx) : pareto_fast(x[i] - mx);
-            y[i] = e;
-            sum += (double)e;
+    const int use_f16 = src1 && src1->type == GGML_TYPE_F16;
+
+    for (int64_t i03 = 0; i03 < ne03; i03++) {
+        for (int64_t i02 = 0; i02 < ne02; i02++) {
+            const int64_t i12 = i02 % ne12, i13 = i03 % ne13;
+            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+                const float * sp = (const float *)((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+                float * dp = (float *)((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+                const char * mp = src1 ? (const char *) src1->data + i01*nb11 + i12*nb12 + i13*nb13 : NULL;
+
+                if (use_f16) {
+                    const ggml_fp16_t * m16 = (const ggml_fp16_t *) mp;
+                    for (int64_t i = 0; i < ne00; i++) dp[i] = scale * sp[i] + GGML_FP16_TO_FP32(m16[i]);
+                } else if (mp) {
+                    const float * m32 = (const float *) mp;
+                    for (int64_t i = 0; i < ne00; i++) dp[i] = scale * sp[i] + m32[i];
+                } else {
+                    for (int64_t i = 0; i < ne00; i++) dp[i] = scale * sp[i];
+                }
+
+                float mx = -INFINITY;
+                for (int64_t i = 0; i < ne00; i++) if (dp[i] > mx) mx = dp[i];
+                double sum = 0;
+                for (int64_t i = 0; i < ne00; i++) {
+                    float e = prec ? pareto_prec(dp[i] - mx) : pareto_fast(dp[i] - mx);
+                    dp[i] = e;
+                    sum += (double) e;
+                }
+                float inv = (float)(1.0 / sum);
+                for (int64_t i = 0; i < ne00; i++) dp[i] *= inv;
+            }
         }
-        float inv = (float)(1.0 / sum);
-        for (size_t i = 0; i < dim; i++) y[i] *= inv;
     }
     return 1;
 }
