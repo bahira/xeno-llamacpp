@@ -256,12 +256,25 @@ float xeno_b243_dotq8(const uint8_t *in, const int8_t *q8, const float *d8, size
     return acc;
 }
 
+/* AVX-VNNI (vpdpbusd) accumulates u8*s8 exactly into int32 - no int16 saturation
+ * and no madd widening. The block-sum correction is unchanged; the AVX2 path is
+ * bit-identical by the 7/8-bit invariant the self-test checks. */
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+#define B243_ACC_ADD(acc, xf, qy) ((acc) = _mm256_dpbusd_epi32((acc), (xf), (qy)))
+#define B243_ACC_HSUM(acc)       b243_hsum_i32(acc)
+#define B243_ONE16_DECL()        /* none needed */
+#else
+#define B243_ACC_ADD(acc, xf, qy) ((acc) = _mm256_add_epi16((acc), _mm256_maddubs_epi16((xf), (qy))))
+#define B243_ACC_HSUM(acc)       b243_hsum_i32(_mm256_madd_epi16((acc), _mm256_set1_epi16(1)))
+#define B243_ONE16_DECL()        const __m256i one16 = _mm256_set1_epi16(1)
+#endif
+
 /* AVX2 int8 dot, one row: maddubs on the 8-bit digit fields; the field's +1
  * offset is removed per 256-block with the block sums of q8 (bs). */
 float xeno_b243_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8,
                           const int32_t *bs, const float *wsc, size_t n) {
 #if defined(__AVX2__)
-    const __m256i one16 = _mm256_set1_epi16(1);
+    B243_ONE16_DECL();
     __m256i acc = _mm256_setzero_si256();
     float accf = 0;
     const uint32_t nplanes = (uint32_t)(n / 32u);
@@ -270,17 +283,17 @@ float xeno_b243_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8,
         if (p % 5u == 0) x = _mm256_loadu_si256((const __m256i *)(in + (p / 5u) * 32u));
         if (p && p % 8u == 0) { /* flush the finished scale block */
             const uint32_t blk = p / 8u - 1u;
-            accf += (float)(b243_hsum_i32(_mm256_madd_epi16(acc, one16)) - bs[blk]) * d8[blk] *
+            accf += (float)(B243_ACC_HSUM(acc) - bs[blk]) * d8[blk] *
                     (wsc ? wsc[blk] : 1.0f);
             acc = _mm256_setzero_si256();
         }
         const __m256i qy = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
-        acc = _mm256_add_epi16(acc, _mm256_maddubs_epi16(b243_field(x), qy));
+        acc = B243_ACC_ADD(acc, b243_field(x), qy);
         if (p % 5u != 4u) x = b243_mul3(x);
     }
     { /* the never-flushed tail */
         const uint32_t blk = (nplanes - 1u) / 8u;
-        accf += (float)(b243_hsum_i32(_mm256_madd_epi16(acc, one16)) - bs[blk]) * d8[blk] *
+        accf += (float)(B243_ACC_HSUM(acc) - bs[blk]) * d8[blk] *
                 (wsc ? wsc[blk] : 1.0f);
     }
     return accf;
@@ -295,7 +308,7 @@ float xeno_b243_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8,
 void xeno_b243_gemv2q8(const uint8_t *in, size_t stride, const int8_t *q8, const float *d8,
                       const int32_t *bs, const float *wsc, size_t n, float out[2]) {
 #if defined(__AVX2__)
-    const __m256i one16 = _mm256_set1_epi16(1);
+    B243_ONE16_DECL();
     const size_t nblk = n / 256u;
     __m256i acca = _mm256_setzero_si256(), accb = _mm256_setzero_si256();
     float fa = 0, fb = 0;
@@ -308,23 +321,23 @@ void xeno_b243_gemv2q8(const uint8_t *in, size_t stride, const int8_t *q8, const
         }
         if (p && p % 8u == 0) { /* flush the finished 256-weight scale block */
             const uint32_t blk = p / 8u - 1u;
-            fa += (float)(b243_hsum_i32(_mm256_madd_epi16(acca, one16)) - bs[blk]) * d8[blk] *
+            fa += (float)(B243_ACC_HSUM(acca) - bs[blk]) * d8[blk] *
                   (wsc ? wsc[blk] : 1.0f);
-            fb += (float)(b243_hsum_i32(_mm256_madd_epi16(accb, one16)) - bs[blk]) * d8[blk] *
+            fb += (float)(B243_ACC_HSUM(accb) - bs[blk]) * d8[blk] *
                   (wsc ? wsc[nblk + blk] : 1.0f);
             acca = _mm256_setzero_si256();
             accb = _mm256_setzero_si256();
         }
         const __m256i qy = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
-        acca = _mm256_add_epi16(acca, _mm256_maddubs_epi16(b243_field(xa), qy));
-        accb = _mm256_add_epi16(accb, _mm256_maddubs_epi16(b243_field(xb), qy));
+        acca = B243_ACC_ADD(acca, b243_field(xa), qy);
+        accb = B243_ACC_ADD(accb, b243_field(xb), qy);
         if (p % 5u != 4u) { xa = b243_mul3(xa); xb = b243_mul3(xb); }
     }
     { /* the never-flushed tail */
         const uint32_t blk = (nplanes - 1u) / 8u;
-        fa += (float)(b243_hsum_i32(_mm256_madd_epi16(acca, one16)) - bs[blk]) * d8[blk] *
+        fa += (float)(B243_ACC_HSUM(acca) - bs[blk]) * d8[blk] *
               (wsc ? wsc[blk] : 1.0f);
-        fb += (float)(b243_hsum_i32(_mm256_madd_epi16(accb, one16)) - bs[blk]) * d8[blk] *
+        fb += (float)(B243_ACC_HSUM(accb) - bs[blk]) * d8[blk] *
               (wsc ? wsc[nblk + blk] : 1.0f);
     }
     out[0] = fa;
@@ -341,7 +354,7 @@ void xeno_b243_gemv2q8(const uint8_t *in, size_t stride, const int8_t *q8, const
 void xeno_b243_gemv4q8(const uint8_t *in, size_t stride, const int8_t *q8, const float *d8,
                       const int32_t *bs, const float *wsc, size_t n, float out[4]) {
 #if defined(__AVX2__)
-    const __m256i one16 = _mm256_set1_epi16(1);
+    B243_ONE16_DECL();
     const size_t nblk = n / 256u;
     __m256i acc[4];
     float f[4] = {0, 0, 0, 0};
@@ -356,21 +369,21 @@ void xeno_b243_gemv4q8(const uint8_t *in, size_t stride, const int8_t *q8, const
         if (p && p % 8u == 0) {
             const uint32_t blk = p / 8u - 1u;
             for (int r = 0; r < 4; r++) {
-                f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk] *
+                f[r] += (float)(B243_ACC_HSUM(acc[r]) - bs[blk]) * d8[blk] *
                         (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
                 acc[r] = _mm256_setzero_si256();
             }
         }
         const __m256i qy = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
         for (int r = 0; r < 4; r++) {
-            acc[r] = _mm256_add_epi16(acc[r], _mm256_maddubs_epi16(b243_field(x[r]), qy));
+            acc[r] = B243_ACC_ADD(acc[r], b243_field(x[r]), qy);
             if (p % 5u != 4u) x[r] = b243_mul3(x[r]);
         }
     }
     {
         const uint32_t blk = (nplanes - 1u) / 8u;
         for (int r = 0; r < 4; r++)
-            f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk] *
+            f[r] += (float)(B243_ACC_HSUM(acc[r]) - bs[blk]) * d8[blk] *
                     (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
     }
     for (int r = 0; r < 4; r++) out[r] = f[r];
@@ -385,7 +398,7 @@ void xeno_b243_gemv4q8(const uint8_t *in, size_t stride, const int8_t *q8, const
 void xeno_b243_gemv8q8(const uint8_t *in, size_t stride, const int8_t *q8, const float *d8,
                       const int32_t *bs, const float *wsc, size_t n, float out[8]) {
 #if defined(__AVX2__)
-    const __m256i one16 = _mm256_set1_epi16(1);
+    B243_ONE16_DECL();
     const size_t nblk = n / 256u;
     __m256i acc[8];
     float f[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -400,21 +413,21 @@ void xeno_b243_gemv8q8(const uint8_t *in, size_t stride, const int8_t *q8, const
         if (p && p % 8u == 0) {
             const uint32_t blk = p / 8u - 1u;
             for (int r = 0; r < 8; r++) {
-                f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk] *
+                f[r] += (float)(B243_ACC_HSUM(acc[r]) - bs[blk]) * d8[blk] *
                         (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
                 acc[r] = _mm256_setzero_si256();
             }
         }
         const __m256i qy = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
         for (int r = 0; r < 8; r++) {
-            acc[r] = _mm256_add_epi16(acc[r], _mm256_maddubs_epi16(b243_field(x[r]), qy));
+            acc[r] = B243_ACC_ADD(acc[r], b243_field(x[r]), qy);
             if (p % 5u != 4u) x[r] = b243_mul3(x[r]);
         }
     }
     {
         const uint32_t blk = (nplanes - 1u) / 8u;
         for (int r = 0; r < 8; r++)
-            f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk] *
+            f[r] += (float)(B243_ACC_HSUM(acc[r]) - bs[blk]) * d8[blk] *
                     (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
     }
     for (int r = 0; r < 8; r++) out[r] = f[r];
@@ -732,6 +745,14 @@ static int bench(void) {
 }
 
 int main(int argc, char **argv) {
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+    /* the VNNI path uses vpdpbusd: skip cleanly on a CPU without AVX-VNNI */
+    if (!__builtin_cpu_supports("avxvnni") && !__builtin_cpu_supports("avx512vnni")) {
+        printf("AVX-VNNI not supported by this CPU - VNNI kernels skipped (AVX2 binary covers the fallback)\n");
+        return 0;
+    }
+    printf("AVX-VNNI kernels active (vpdpbusd)\n");
+#endif
     if (argc == 1) return selftest();
     if (argc == 2 && strcmp(argv[1], "bench") == 0) return bench();
     fprintf(stderr, "usage: %s [bench]\n", argv[0]);
