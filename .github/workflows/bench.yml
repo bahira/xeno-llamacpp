@@ -104,18 +104,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the AVX-VNNI B243 kernel (vpdpbusd, guarded by __AVXVNNI__)
         run: |
-          gcc -O3 -march=native -mavx2 -mavxvnni -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243_vnni -lm || echo BUILD_FAIL
-          gcc -O3 -march=native -mavx2 -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243_avx2 -lm
+          # baseline must NOT inherit VNNI from -march=native, or the A/B compares VNNI to VNNI
+          gcc -O3 -mavx2 -mfma -mbmi2 -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243_avx2 -lm
+          gcc -O3 -mavx2 -mfma -mbmi2 -mavxvnni -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243_vnni -lm
       - name: Self-test and bench, VNNI vs AVX2 on the same runner
         run: |
+          # no pipe: a crash must fail the job, never hide behind tee
+          run() { echo "== $1"; ./$1 > "$2" 2>&1; echo "exit=$?"; cat "$2"; }
           grep -o -m1 -E 'avx512vnni|avx_vnni|avxvnni' /proc/cpuinfo || echo "no VNNI flag in cpuinfo"
           mkdir -p bench-results-vnni
-          echo "== AVX2 build (baseline, paired)"
-          ./xeno_b243_avx2 | tee "bench-results-vnni/b243-selftest-avx2-${GITHUB_RUN_ID}.log"
-          ./xeno_b243_avx2 bench | tee "bench-results-vnni/b243-bench-avx2-${GITHUB_RUN_ID}.log"
-          echo "== VNNI build"
-          ./xeno_b243_vnni | tee "bench-results-vnni/b243-selftest-vnni-${GITHUB_RUN_ID}.log"
-          ./xeno_b243_vnni bench | tee "bench-results-vnni/b243-bench-vnni-${GITHUB_RUN_ID}.log"
+          run xeno_b243_avx2 "bench-results-vnni/b243-selftest-avx2-${GITHUB_RUN_ID}.log"
+          run "xeno_b243_avx2 bench" "bench-results-vnni/b243-bench-avx2-${GITHUB_RUN_ID}.log"
+          run xeno_b243_vnni "bench-results-vnni/b243-selftest-vnni-${GITHUB_RUN_ID}.log"
+          run "xeno_b243_vnni bench" "bench-results-vnni/b243-bench-vnni-${GITHUB_RUN_ID}.log"
       - name: Upload logs
         uses: actions/upload-artifact@v4
         with:
