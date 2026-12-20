@@ -4,7 +4,8 @@
  *   1. each 256-weight sub-block is dequantised with its scale forced to 1
  *      (llama.cpp's own dequantize_row_tq1_0), giving the trits 0..2,
  *   2. the trits are B243-packed row by row (5 trits/byte, digit n-major,
- *      rows padded to a 160 multiple),
+ *      rows padded to a 160 multiple; the byte is the 8-bit rescaled base-3
+ *      encoding of xeno_b243.c, whose all-8-bit SIMD extraction is exact),
  *   3. the real per-256 scales are kept raw (f32 here).
  * mul_mat then quantises the activation to int8 per 256-block and accumulates
  * exact integer products per 32-wide digit plane; a plane never straddles a
@@ -123,69 +124,66 @@ static const xeno_b243_entry_t *xeno_b243_get_or_pack(const void *data, size_t r
     return &g_entries[n];
 }
 
-/* one row: exact int8 dot, the per-256 scale applied once per 8 digit planes */
-static float xeno_b243_row_dot(const xeno_b243_entry_t *e, size_t r,
-                               const int8_t *q8, const float *d8) {
+/* tail (fewer than 4 rows left): exact scalar dot, weight and act scale per block */
+static float xeno_b243_row_dot_tail(const xeno_b243_entry_t *e, size_t r,
+                                    const int8_t *q8, const float *d8) {
     const uint8_t *pk = e->stream + r * e->row_bytes;
     const float *sc = e->scales + r * (e->cols / 256u);
-    const uint32_t nplanes = (uint32_t)e->cols / 32u;
-    int32_t run = 0;
+    uint8_t trits[B243_GROUP];
     float acc = 0;
+    int64_t run = 0;
+    const uint32_t nplanes = (uint32_t)e->cols / 32u;
     for (uint32_t p = 0; p < nplanes; p++) {
         if (p && p % 8u == 0) {
-            acc += (float)run * sc[p / 8u - 1u] * d8[p / 8u - 1u]; /* weight AND act scales */
+            acc += (float)run * d8[p / 8u - 1u] * sc[p / 8u - 1u];
             run = 0;
         }
-        const uint32_t g = p / 5u, nd = p % 5u;
-        const __m256i b = _mm256_loadu_si256((const __m256i *)(pk + g * 32u));
-        const __m256i lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b));
-        const __m256i hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(b, 1));
-        const __m256i qv = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
-        const __m256i ql = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(qv));
-        const __m256i qh = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(qv, 1));
-        const __m256i s = _mm256_add_epi32(_mm256_madd_epi16(b243_val(lo, nd), ql),
-                                          _mm256_madd_epi16(b243_val(hi, nd), qh));
-        run += b243_hsum_i32(s);
+        if (p % 5u == 0) xeno_b243_unpack(pk + (p / 5u) * 32u, B243_GROUP, trits);
+        const uint8_t *tp = trits + (p % 5u) * 32u;
+        for (uint32_t i = 0; i < 32; i++) run += ((int)tp[i] - 1) * (int)q8[p * 32u + i];
     }
-    acc += (float)run * sc[e->cols / 256u - 1u] * d8[e->cols / 256u - 1u];
+    acc += (float)run * d8[nplanes / 8u - 1u] * sc[nplanes / 8u - 1u];
     return acc;
 }
 
-/* two rows at once: the activation q8 vectors are loaded once for both */
-static void xeno_b243_row_dot2(const xeno_b243_entry_t *e, size_t r,
-                               const int8_t *q8, const float *d8, float out[2]) {
-    const uint8_t *pka = e->stream + r * e->row_bytes;
-    const uint8_t *pkb = pka + e->row_bytes;
-    const float *sca = e->scales + r * (e->cols / 256u);
-    const float *scb = sca + (e->cols / 256u);
+/* four rows at once: the activation q8 vectors are loaded once for all four */
+static void xeno_b243_row_dot4(const xeno_b243_entry_t *e, size_t r,
+                               const int8_t *q8, const float *d8, const int32_t *bs,
+                               float out[4]) {
+    const __m256i one16 = _mm256_set1_epi16(1);
+    const uint8_t *pk = e->stream + r * e->row_bytes;
     const uint32_t nplanes = (uint32_t)e->cols / 32u;
-    int32_t runa = 0, runb = 0;
-    float acca = 0, accb = 0;
+    const float *sc = e->scales + r * (e->cols / 256u);
+    __m256i acc[4];
+    float f[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 4; i++) acc[i] = _mm256_setzero_si256();
+    __m256i x[4];
+    for (int i = 0; i < 4; i++) x[i] = _mm256_setzero_si256();
     for (uint32_t p = 0; p < nplanes; p++) {
+        if (p % 5u == 0)
+            for (int i = 0; i < 4; i++)
+                x[i] = _mm256_loadu_si256((const __m256i *)(pk + (size_t)i * e->row_bytes + (p / 5u) * 32u));
         if (p && p % 8u == 0) {
             const uint32_t blk = p / 8u - 1u;
-            acca += (float)runa * sca[blk] * d8[blk];
-            accb += (float)runb * scb[blk] * d8[blk];
-            runa = runb = 0;
+            for (int i = 0; i < 4; i++) {
+                f[i] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[i], one16)) - bs[blk]) *
+                        d8[blk] * sc[blk];
+                acc[i] = _mm256_setzero_si256();
+            }
         }
-        const uint32_t g = p / 5u, nd = p % 5u;
-        const __m256i qv = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
-        const __m256i ql = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(qv));
-        const __m256i qh = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(qv, 1));
-        __m256i b = _mm256_loadu_si256((const __m256i *)(pka + g * 32u));
-        __m256i lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b));
-        __m256i hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(b, 1));
-        runa += b243_hsum_i32(_mm256_add_epi32(_mm256_madd_epi16(b243_val(lo, nd), ql),
-                                              _mm256_madd_epi16(b243_val(hi, nd), qh)));
-        b = _mm256_loadu_si256((const __m256i *)(pkb + g * 32u));
-        lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b));
-        hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(b, 1));
-        runb += b243_hsum_i32(_mm256_add_epi32(_mm256_madd_epi16(b243_val(lo, nd), ql),
-                                              _mm256_madd_epi16(b243_val(hi, nd), qh)));
+        const __m256i qy = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
+        for (int i = 0; i < 4; i++) {
+            acc[i] = _mm256_add_epi16(acc[i], _mm256_maddubs_epi16(b243_field(x[i]), qy));
+            if (p % 5u != 4u) x[i] = b243_mul3(x[i]);
+        }
     }
-    const uint32_t last = e->cols / 256u - 1u;
-    out[0] = acca + (float)runa * sca[last] * d8[last];
-    out[1] = accb + (float)runb * scb[last] * d8[last];
+    {
+        const uint32_t blk = (nplanes - 1u) / 8u;
+        for (int i = 0; i < 4; i++)
+            f[i] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[i], one16)) - bs[blk]) *
+                    d8[blk] * sc[blk];
+    }
+    for (int i = 0; i < 4; i++) out[i] = f[i];
 }
 
 int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tensor *dst) {
@@ -212,7 +210,8 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
 
     int8_t *q8 = (int8_t *)malloc(cols);
     float *d8 = (float *)malloc((cols / 256u) * sizeof(float));
-    if (!q8 || !d8) { free(q8); free(d8); return 0; }
+    int32_t *bs = (int32_t *)malloc((cols / 256u) * sizeof(int32_t));
+    if (!q8 || !d8 || !bs) { free(q8); free(d8); free(bs); return 0; }
     static int debug = -1;
     if (debug < 0) { const char *ev = getenv("XENO_B243_DEBUG"); debug = (ev && ev[0] == '1'); }
     if (debug) fprintf(stderr, "[B243-DEBUG] mul_mat rows=%zu cols=%zu batch=%zu ith=%zu/%zu\n",
@@ -221,14 +220,14 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
         const float *act = (const float *)((const char *)src1->data + it * src1->nb[1]);
         float *out = (float *)((char *)dst->data + it * dst->nb[1]);
         xeno_b243_quant_act(act, cols, q8, d8);
+        xeno_b243_block_sums(q8, cols, bs);
         size_t r = r0;
-        for (; r + 1 < r1; r += 2) {
-            float o2[2];
-            xeno_b243_row_dot2(e, r, q8, d8, o2);
-            out[r] = o2[0];
-            out[r + 1] = o2[1];
+        for (; r + 3 < r1; r += 4) {
+            float o4[4];
+            xeno_b243_row_dot4(e, r, q8, d8, bs, o4);
+            for (int i = 0; i < 4; i++) out[r + i] = o4[i];
         }
-        for (; r < r1; r++) out[r] = xeno_b243_row_dot(e, r, q8, d8);
+        for (; r < r1; r++) out[r] = xeno_b243_row_dot_tail(e, r, q8, d8);
         if (debug && it == 0 && r0 < r1) { /* naive: full decode + scaled dense dot */
             uint8_t *trits = (uint8_t *)malloc((e->row_bytes / 32) * B243_GROUP);
             float naive = 0;
@@ -241,5 +240,6 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
     }
     free(q8);
     free(d8);
+    free(bs);
     return 1;
 }
