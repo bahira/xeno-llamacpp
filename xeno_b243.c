@@ -27,6 +27,11 @@
  * Build: gcc -O3 -mavx2 -mfma -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243 -lm
  *   ./xeno_b243            self-test
  *   ./xeno_b243 bench      dot throughput
+ *
+ * B2 (added for M2 of GOAL 2026-12-20): the same trits, 2 bits each, 4 per byte,
+ * 4 planes per 32-byte chunk, no padding. Bigger than B243 (2.0 vs 1.6 b/w) but
+ * the digit extraction is one shift plus a mask instead of a mul3 chain. Layout
+ * and kernels below the AVX-512 block; B243 is untouched.
  */
 #include <immintrin.h>
 #include <math.h>
@@ -495,6 +500,218 @@ void xeno_b243_gemv8q8_avx512(const uint8_t *in, size_t stride, const int8_t *q8
     for (int r = 0; r < 8; r++) out[r] = f[r];
 }
 #endif
+/* --- B2: 2 bits per trit, 4 trits per byte, no padding (0.25 B/w) ---------
+ *
+ * B243 reaches its digits through a 5-deep mul3 chain. B2 pays 25% more bytes
+ * (2.0 b/w vs 1.6) for a shift-and-mask extraction: one 32-byte chunk holds 4
+ * planes of 32 weights, plane j in bits 2j..2j+1 of every byte, byte i of the
+ * chunk covering weight 128*c + 32*j + i. A 256-weight scale block is exactly
+ * 2 chunks, so the flush structure and the block-sum correction are B243's.
+ * A chunk has no padding: a row is exactly n/4 bytes (n % 128 == 0).
+ * The kernels additionally require n % 256 == 0 (a whole number of blocks).
+ */
+
+size_t xeno_b2_pack(const uint8_t *trits, size_t n, uint8_t *out) {
+    for (size_t c = 0; c < n; c += 128) {
+        for (uint32_t i = 0; i < 32; i++) {
+            uint8_t b = 0;
+            for (uint32_t j = 0; j < 4; j++)
+                b |= (uint8_t)((trits[c + j * 32 + i] & 3u) << (2 * j));
+            out[c / 4 + i] = b;
+        }
+    }
+    return n / 4;
+}
+
+void xeno_b2_unpack(const uint8_t *in, size_t n, uint8_t *trits) {
+    for (size_t c = 0; c < n; c += 128)
+        for (uint32_t i = 0; i < 32; i++) {
+            const uint8_t b = in[c / 4 + i];
+            for (uint32_t j = 0; j < 4; j++) trits[c + j * 32 + i] = (uint8_t)((b >> (2 * j)) & 3u);
+        }
+}
+
+/* Scalar reference with xeno_b243_dotq8's summation order: per 32-wide plane,
+ * the exact integer sum times that plane's block scale. It removes the field's
+ * +1 offset per weight instead of via bs, so a wrong bs makes it disagree with
+ * the kernels - that is the check, not a bug. */
+float xeno_b2_dotq8_ref(const uint8_t *in, const int8_t *q8, const float *d8,
+                        const int32_t *bs, const float *wsc, size_t n) {
+    uint8_t trits[128];
+    float acc = 0;
+    for (size_t c = 0; c < n; c += 128) {
+        xeno_b2_unpack(in + c / 4, 128, trits);
+        for (uint32_t j = 0; j < 4; j++) {
+            int64_t s = 0;
+            for (uint32_t i = 0; i < 32; i++)
+                s += ((int)trits[j * 32 + i] - 1) * (int)q8[c + j * 32 + i];
+            const size_t blk = (c + j * 32u) / 256u;
+            acc += (float)s * d8[blk] * (wsc ? wsc[blk] : 1.0f);
+        }
+    }
+    (void)bs;
+    return acc;
+}
+
+#if defined(__AVX2__)
+/* plane j of a chunk. The 16-bit shift leaks the neighbouring byte's low bits
+ * into bits 8.. of the other byte; masking each byte with 3 drops them, so the
+ * field is exact for every input byte (the self-test checks all 256 values). */
+#define XENO_B2_PLANE(acc, x, qy, j) do { \
+        const __m256i f_ = _mm256_and_si256(_mm256_srli_epi16((x), 2 * (j)), m3); \
+        (acc) = B243_ACC_ADD((acc), f_, (qy)); \
+    } while (0)
+#endif
+
+/* int8 dot, one row, B2 layout. Same result as xeno_b243_dotq8 on B243. */
+float xeno_b2_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8,
+                         const int32_t *bs, const float *wsc, size_t n) {
+#if defined(__AVX2__)
+    B243_ONE16_DECL();
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const uint32_t nchunk = (uint32_t)(n / 128u);
+    __m256i acc = _mm256_setzero_si256();
+    float accf = 0;
+    for (uint32_t c = 0; c < nchunk; c++) {
+        if (c && c % 2u == 0) { /* flush the finished 2-chunk scale block */
+            const uint32_t blk = c / 2u - 1u;
+            accf += (float)(B243_ACC_HSUM(acc) - bs[blk]) * d8[blk] * (wsc ? wsc[blk] : 1.0f);
+            acc = _mm256_setzero_si256();
+        }
+        const __m256i x = _mm256_loadu_si256((const __m256i *)(in + (size_t)c * 32u));
+        const int8_t *q = q8 + (size_t)c * 128u;
+        XENO_B2_PLANE(acc, x, _mm256_loadu_si256((const __m256i *)(q + 0)), 0);
+        XENO_B2_PLANE(acc, x, _mm256_loadu_si256((const __m256i *)(q + 32)), 1);
+        XENO_B2_PLANE(acc, x, _mm256_loadu_si256((const __m256i *)(q + 64)), 2);
+        XENO_B2_PLANE(acc, x, _mm256_loadu_si256((const __m256i *)(q + 96)), 3);
+    }
+    { /* the never-flushed tail */
+        const uint32_t blk = nchunk / 2u - 1u;
+        accf += (float)(B243_ACC_HSUM(acc) - bs[blk]) * d8[blk] * (wsc ? wsc[blk] : 1.0f);
+    }
+    return accf;
+#else
+    return xeno_b2_dotq8_ref(in, q8, d8, bs, wsc, n);
+#endif
+}
+
+/* 4 rows, one token: the q8 loads are shared, the chunk loads are per row. */
+void xeno_b2_gemv4q8(const uint8_t *in, size_t stride, const int8_t *q8, const float *d8,
+                     const int32_t *bs, const float *wsc, size_t n, float out[4]) {
+#if defined(__AVX2__)
+    B243_ONE16_DECL();
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const size_t nblk = n / 256u;
+    const uint32_t nchunk = (uint32_t)(n / 128u);
+    __m256i acc[4];
+    float f[4] = {0, 0, 0, 0};
+    for (int r = 0; r < 4; r++) acc[r] = _mm256_setzero_si256();
+    for (uint32_t c = 0; c < nchunk; c++) {
+        if (c && c % 2u == 0) {
+            const uint32_t blk = c / 2u - 1u;
+            for (int r = 0; r < 4; r++) {
+                f[r] += (float)(B243_ACC_HSUM(acc[r]) - bs[blk]) * d8[blk] *
+                        (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
+                acc[r] = _mm256_setzero_si256();
+            }
+        }
+        __m256i x[4];
+        for (int r = 0; r < 4; r++)
+            x[r] = _mm256_loadu_si256((const __m256i *)(in + (size_t)r * stride + (size_t)c * 32u));
+        const int8_t *q = q8 + (size_t)c * 128u;
+#define XENO_B2_G4(j) do { \
+            const __m256i qy_ = _mm256_loadu_si256((const __m256i *)(q + 32 * (j))); \
+            for (int r_ = 0; r_ < 4; r_++) { \
+                const __m256i f_ = _mm256_and_si256(_mm256_srli_epi16(x[r_], 2 * (j)), m3); \
+                acc[r_] = B243_ACC_ADD(acc[r_], f_, qy_); \
+            } \
+        } while (0)
+        XENO_B2_G4(0); XENO_B2_G4(1); XENO_B2_G4(2); XENO_B2_G4(3);
+#undef XENO_B2_G4
+    }
+    {
+        const uint32_t blk = nchunk / 2u - 1u;
+        for (int r = 0; r < 4; r++)
+            f[r] += (float)(B243_ACC_HSUM(acc[r]) - bs[blk]) * d8[blk] *
+                    (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
+    }
+    for (int r = 0; r < 4; r++) out[r] = f[r];
+#else
+    for (int r = 0; r < 4; r++)
+        out[r] = xeno_b2_dotq8_ref(in + (size_t)r * stride, q8, d8, bs,
+                                   wsc ? wsc + (size_t)r * (n / 256u) : NULL, n);
+#endif
+}
+
+/* 4 rows x up to 2 tokens: each chunk is loaded once and feeds both tokens, so
+ * the weights are read once per token pair. Out is token-major:
+ * out[t*out_tok + r]. ntokens == 1 does the single-token work. */
+void xeno_b2_gemv4q8_b2(const uint8_t *in, size_t stride, const int8_t *q8, size_t q8_tok,
+                        const float *d8, const int32_t *bs, size_t blk_tok, const float *wsc,
+                        size_t n, size_t ntokens, float *out, size_t out_tok) {
+    if (ntokens == 1) {
+        float o4[4];
+        xeno_b2_gemv4q8(in, stride, q8, d8, bs, wsc, n, o4);
+        for (int r = 0; r < 4; r++) out[r] = o4[r];
+        return;
+    }
+    if (ntokens > 2) ntokens = 2; /* the caller tiles longer batches */
+#if defined(__AVX2__)
+    B243_ONE16_DECL();
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const size_t nblk = n / 256u;
+    const uint32_t nchunk = (uint32_t)(n / 128u);
+    __m256i acc[4][2];
+    float f[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+    for (int r = 0; r < 4; r++)
+        for (int t = 0; t < 2; t++) acc[r][t] = _mm256_setzero_si256();
+    for (uint32_t c = 0; c < nchunk; c++) {
+        if (c && c % 2u == 0) {
+            const uint32_t blk = c / 2u - 1u;
+            for (int r = 0; r < 4; r++)
+                for (int t = 0; t < 2; t++) {
+                    f[r][t] += (float)(B243_ACC_HSUM(acc[r][t]) - bs[(size_t)t * blk_tok + blk]) *
+                               d8[(size_t)t * blk_tok + blk] *
+                               (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
+                    acc[r][t] = _mm256_setzero_si256();
+                }
+        }
+        __m256i x[4];
+        for (int r = 0; r < 4; r++)
+            x[r] = _mm256_loadu_si256((const __m256i *)(in + (size_t)r * stride + (size_t)c * 32u));
+        const int8_t *q0 = q8 + (size_t)c * 128u, *q1 = q0 + q8_tok;
+#define XENO_B2_G42(j) do { \
+            const __m256i qy0_ = _mm256_loadu_si256((const __m256i *)(q0 + 32 * (j))); \
+            const __m256i qy1_ = _mm256_loadu_si256((const __m256i *)(q1 + 32 * (j))); \
+            for (int r_ = 0; r_ < 4; r_++) { \
+                const __m256i f_ = _mm256_and_si256(_mm256_srli_epi16(x[r_], 2 * (j)), m3); \
+                acc[r_][0] = B243_ACC_ADD(acc[r_][0], f_, qy0_); \
+                acc[r_][1] = B243_ACC_ADD(acc[r_][1], f_, qy1_); \
+            } \
+        } while (0)
+        XENO_B2_G42(0); XENO_B2_G42(1); XENO_B2_G42(2); XENO_B2_G42(3);
+#undef XENO_B2_G42
+    }
+    {
+        const uint32_t blk = nchunk / 2u - 1u;
+        for (int r = 0; r < 4; r++)
+            for (int t = 0; t < 2; t++)
+                f[r][t] += (float)(B243_ACC_HSUM(acc[r][t]) - bs[(size_t)t * blk_tok + blk]) *
+                           d8[(size_t)t * blk_tok + blk] *
+                           (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
+    }
+    for (int t = 0; t < 2; t++)
+        for (int r = 0; r < 4; r++) out[(size_t)t * out_tok + r] = f[r][t];
+#else
+    for (size_t t = 0; t < ntokens; t++)
+        for (int r = 0; r < 4; r++)
+            out[t * out_tok + r] = xeno_b2_dotq8_ref(in + (size_t)r * stride,
+                                                     q8 + t * q8_tok, d8 + t * blk_tok,
+                                                     bs + t * blk_tok,
+                                                     wsc ? wsc + (size_t)r * (n / 256u) : NULL, n);
+#endif
+}
+
 /* ------------------------------- self-test ------------------------------- */
 
 #ifndef XENO_B243_NO_MAIN
@@ -643,6 +860,142 @@ static int selftest(void) {
     double dense = 0;
     for (size_t i = 0; i < n; i++) dense += ((double)t[i] - 1.0) * act[i];
     printf("dense %.6f | b243 %.6f | rel %.3e\n", dense, avx, fabs(dense - avx) / fabs(dense));
+    /* ---- B2 (2 bits/trit): layout, extraction, kernels ---- */
+    {
+        const size_t nblk = n / 256;
+        uint8_t *b2 = malloc(n / 4 + 64), *b2r = malloc(n + 64), *pk243 = malloc(n / 5 + 64);
+        int8_t *q8 = malloc(n);
+        float *d8 = malloc(nblk * sizeof(float));
+        int32_t *bs = malloc(nblk * sizeof(int32_t));
+        float *wsc = malloc(4 * nblk * sizeof(float));
+        uint8_t tr[128], pk1[32], r1[128];
+        int bad = 0;
+        /* every 4-trit combination at every byte position, deterministic elsewhere */
+        for (uint32_t i = 0; i < 32; i++)
+            for (uint32_t combo = 0; combo < 81; combo++) {
+                uint32_t v = combo;
+                for (uint32_t j = 0; j < 4; j++) { tr[j * 32 + i] = (uint8_t)(v % 3u); v /= 3u; }
+                for (uint32_t j = 0; j < 4; j++)
+                    for (uint32_t k = 0; k < 32; k++)
+                        if (k != i) tr[j * 32 + k] = (uint8_t)((j + k) % 3u);
+                xeno_b2_pack(tr, 128, pk1);
+                xeno_b2_unpack(pk1, 128, r1);
+                if (memcmp(tr, r1, 128) != 0) bad++;
+                for (uint32_t j = 0; j < 4; j++)
+                    if (((pk1[i] >> (2 * j)) & 3u) != tr[j * 32 + i]) bad++;
+            }
+        { /* random trits, n = 65536 */
+            const size_t nn = 65536;
+            uint8_t *tt = malloc(nn), *rr = malloc(nn);
+            for (size_t i = 0; i < nn; i++) tt[i] = (uint8_t)(next_u32() % 3u);
+            size_t got = xeno_b2_pack(tt, nn, b2);
+            xeno_b2_unpack(b2, nn, rr);
+            if (got != nn / 4 || memcmp(tt, rr, nn) != 0) bad++;
+            free(tt); free(rr);
+        }
+        printf("b2 pack/unpack 81 x 32 positions + random 65536: %s\n", bad ? "FAIL" : "exact");
+        if (bad) fails++;
+#if defined(__AVX2__)
+        { /* plane j of a chunk is bits 2j..2j+1 of every byte; all 256 byte values */
+            int xbad = 0;
+            const __m256i m3 = _mm256_set1_epi8(3);
+            for (uint32_t v = 0; v < 256; v++) {
+                const __m256i x = _mm256_set1_epi8((char)v);
+                uint8_t got[4][32];
+                _mm256_storeu_si256((__m256i *)got[0], _mm256_and_si256(x, m3));
+                _mm256_storeu_si256((__m256i *)got[1], _mm256_and_si256(_mm256_srli_epi16(x, 2), m3));
+                _mm256_storeu_si256((__m256i *)got[2], _mm256_and_si256(_mm256_srli_epi16(x, 4), m3));
+                _mm256_storeu_si256((__m256i *)got[3], _mm256_and_si256(_mm256_srli_epi16(x, 6), m3));
+                for (uint32_t j = 0; j < 4; j++)
+                    for (uint32_t i = 0; i < 32; i++)
+                        if (got[j][i] != ((v >> (2 * j)) & 3u)) xbad++;
+            }
+            for (uint32_t c = 0; c < 512; c++) { /* and on random chunks vs the scalar unpack */
+                for (uint32_t i = 0; i < 32; i++) pk1[i] = (uint8_t)next_u32();
+                const __m256i x = _mm256_loadu_si256((const __m256i *)pk1);
+                uint8_t got[4][32];
+                _mm256_storeu_si256((__m256i *)got[0], _mm256_and_si256(x, m3));
+                _mm256_storeu_si256((__m256i *)got[1], _mm256_and_si256(_mm256_srli_epi16(x, 2), m3));
+                _mm256_storeu_si256((__m256i *)got[2], _mm256_and_si256(_mm256_srli_epi16(x, 4), m3));
+                _mm256_storeu_si256((__m256i *)got[3], _mm256_and_si256(_mm256_srli_epi16(x, 6), m3));
+                xeno_b2_unpack(pk1, 128, tr);
+                for (uint32_t j = 0; j < 4; j++)
+                    for (uint32_t i = 0; i < 32; i++)
+                        if (got[j][i] != tr[j * 32 + i]) xbad++;
+            }
+            printf("b2 digit extraction avx2 vs scalar: %s\n", xbad ? "FAIL" : "exact");
+            if (xbad) fails++;
+        }
+#endif
+        for (size_t k = 0; k < 4 * nblk; k++) wsc[k] = 0.5f + (float)(next_u32() % 1001u) / 1000.0f;
+        xeno_b243_quant_act(act, n, q8, d8);
+        xeno_b243_block_sums(q8, n, bs);
+        xeno_b2_pack(t, n, b2);
+        for (int r = 0; r < 4; r++) xeno_b2_pack(t, n, b2r + (size_t)r * (n / 4)); /* the same row 4x */
+        {
+            float rref = xeno_b2_dotq8_ref(b2, q8, d8, bs, NULL, n);
+            float ravx = xeno_b2_dotq8_avx2(b2, q8, d8, bs, NULL, n);
+            double rel = fabs((double)ravx - rref) / (fabs(rref) + 1e-30);
+            printf("b2 dotq8 avx2 %.6f | ref %.6f | rel %.3e %s\n",
+                   ravx, rref, rel, rel < 1e-5 ? "OK" : "FAIL");
+            if (!(rel < 1e-5)) fails++;
+            /* the ref keeps xeno_b243_dotq8's summation order: same trits in B243 agree */
+            xeno_b243_pack(t, n, pk243);
+            float r243 = xeno_b243_dotq8(pk243, q8, d8, n);
+            double relx = fabs((double)rref - r243) / (fabs(r243) + 1e-30);
+            printf("b2 ref vs b243 dotq8 (same trits) rel %.3e %s\n", relx, relx < 1e-7 ? "OK" : "FAIL");
+            if (!(relx < 1e-7)) fails++;
+        }
+        {
+            float g4[4], gr[4];
+            xeno_b2_gemv4q8(b2r, n / 4, q8, d8, bs, wsc, n, g4);
+            double worst = 0;
+            for (int r = 0; r < 4; r++) {
+                gr[r] = xeno_b2_dotq8_ref(b2r + (size_t)r * (n / 4), q8, d8, bs,
+                                          wsc + (size_t)r * nblk, n);
+                double q = fabs((double)g4[r] - gr[r]) / (fabs(gr[r]) + 1e-30);
+                if (q > worst) worst = q;
+            }
+            printf("b2 gemv4q8 (wsc) worst rel %.3e %s\n", worst, worst < 1e-4 ? "OK" : "FAIL");
+            if (!(worst < 1e-4)) fails++;
+            { /* 4 rows x 2 tokens; out stride 6 leaves slots 4,5 as a guard band */
+                const size_t ot = 6;
+                int8_t *q8b = malloc(2 * n);
+                float *d8b = malloc(2 * nblk * sizeof(float));
+                int32_t *bsb = malloc(2 * nblk * sizeof(int32_t));
+                float ob[12], o1[4];
+                memcpy(q8b, q8, n);
+                memcpy(d8b, d8, nblk * sizeof(float));
+                memcpy(bsb, bs, nblk * sizeof(int32_t));
+                for (size_t i = 0; i < n; i++) q8b[n + i] = (int8_t)((int)(next_u32() % 255u) - 127);
+                for (size_t k = 0; k < nblk; k++)
+                    d8b[nblk + k] = 0.5f + (float)(next_u32() % 1000u) / 1000.0f;
+                xeno_b243_block_sums(q8b + n, n, bsb + nblk);
+                for (int i = 0; i < 12; i++) ob[i] = -12345.0f;
+                xeno_b2_gemv4q8_b2(b2r, n / 4, q8b, n, d8b, bsb, nblk, wsc, n, 2, ob, ot);
+                double bw = 0;
+                for (int t = 0; t < 2; t++)
+                    for (int r = 0; r < 4; r++) {
+                        float e = xeno_b2_dotq8_ref(b2r + (size_t)r * (n / 4), q8b + (size_t)t * n,
+                                                    d8b + (size_t)t * nblk, bsb + (size_t)t * nblk,
+                                                    wsc + (size_t)r * nblk, n);
+                        double q = fabs((double)ob[t * ot + r] - e) / (fabs(e) + 1e-30);
+                        if (q > bw) bw = q;
+                    }
+                const int guard = ob[4] != -12345.0f || ob[5] != -12345.0f;
+                printf("b2 gemv4x2q8 (wsc, 2 tokens) worst rel %.3e %s | out stride untouched: %s\n",
+                       bw, bw < 1e-4 ? "OK" : "FAIL", guard ? "FAIL" : "OK");
+                if (!(bw < 1e-4) || guard) fails++;
+                xeno_b2_gemv4q8_b2(b2r, n / 4, q8, n, d8, bs, nblk, wsc, n, 1, o1, ot);
+                int ok1 = 1;
+                for (int r = 0; r < 4; r++) if (o1[r] != g4[r]) ok1 = 0;
+                printf("b2 gemv4x1q8 == gemv4q8: %s\n", ok1 ? "OK" : "FAIL");
+                if (!ok1) fails++;
+                free(q8b); free(d8b); free(bsb);
+            }
+        }
+        free(b2); free(b2r); free(pk243); free(q8); free(d8); free(bs); free(wsc);
+    }
     printf(fails ? "SELF-TEST FAILED (%d)\n" : "SELF-TEST PASS\n", fails);
     free(t); free(rt); free(pk); free(act);
     return fails ? 1 : 0;
@@ -738,6 +1091,51 @@ static int bench(void) {
         free(pk8);
     }
 #endif
+    /* ---- B2 (2 bits/trit): 4 rows, and 4 rows x 2 tokens ---- */
+    {
+        const size_t nblk = n / 256;
+        uint8_t *b2r = malloc(4 * (n / 4) + 64);
+        int8_t *q8b = malloc(2 * n);
+        float *d8b = malloc(2 * nblk * sizeof(float));
+        int32_t *bsb = malloc(2 * nblk * sizeof(int32_t));
+        if (b2r && q8b && d8b && bsb) {
+            for (int r = 0; r < 4; r++) xeno_b2_pack(t, n, b2r + (size_t)r * (n / 4));
+            memcpy(q8b, q8, n);
+            for (size_t i = 0; i < n; i++) q8b[n + i] = (int8_t)-q8[i]; /* token 1 = -token 0 */
+            memcpy(d8b, d8, nblk * sizeof(float));
+            memcpy(d8b + nblk, d8, nblk * sizeof(float));
+            memcpy(bsb, bs, nblk * sizeof(int32_t));
+            for (size_t k = 0; k < nblk; k++) bsb[nblk + k] = -bs[k];
+            double bb2q = 1e9, bb2g4 = 1e9, bb2b = 1e9;
+            float rb2 = 0, rb2g4[4] = {0, 0, 0, 0}, ob[8] = {0};
+            for (int rep = 0; rep < 3; rep++) {
+                double t0 = now_cpu();
+                rb2 = xeno_b2_dotq8_avx2(b2r, q8, d8, bs, NULL, n);
+                double tb = now_cpu() - t0;
+                if (tb < bb2q) bb2q = tb;
+                t0 = now_cpu();
+                xeno_b2_gemv4q8(b2r, n / 4, q8, d8, bs, NULL, n, rb2g4);
+                tb = now_cpu() - t0;
+                if (tb < bb2g4) bb2g4 = tb;
+                t0 = now_cpu();
+                xeno_b2_gemv4q8_b2(b2r, n / 4, q8b, n, d8b, bsb, nblk, NULL, n, 2, ob, 4);
+                tb = now_cpu() - t0;
+                if (tb < bb2b) bb2b = tb;
+            }
+            printf("bench B2 n=%zuM weights, 2 bits/trit (%.4f B/w), min of 3:\n",
+                   n >> 20, (double)(n / 4) * 8.0 / (double)n);
+            printf("  b2 dotq8 avx2  %6.3f s  %7.1f Mw/s  (%.2fx the B243 dotq8)  result %.4f\n",
+                   bb2q, n / bb2q / 1e6, best_q / bb2q, rb2);
+            printf("  b2 gemv4q8     %6.3f s  %7.1f Mw/s  (%.2fx the B243 gemv4q8)  results %.4f / %.4f\n",
+                   bb2g4, 4.0 * n / bb2g4 / 1e6, best_q4 / bb2g4, rb2g4[0], rb2g4[3]);
+            printf("  b2 gemv4x2q8   %6.3f s  %7.1f Mw/s  (%.2fx the B243 gemv4q8 per weight-token,"
+                   " 8*n products)  results %.4f / %.4f (tok1 = -tok0)\n",
+                   bb2b, 8.0 * n / bb2b / 1e6, 2.0 * best_q4 / bb2b, ob[0], ob[4]);
+        } else {
+            printf("bench B2 skipped (allocation failed)\n");
+        }
+        free(b2r); free(q8b); free(d8b); free(bsb);
+    }
     free(q8); free(d8); free(bs);
     free(pk4);
     free(t); free(pk); free(act);

@@ -1,16 +1,18 @@
-/* XENO-B243 hook for llama.cpp (ggml-cpu): TQ1_0 weights served from a B243 stream.
+/* XENO-B243/B2 hook for llama.cpp (ggml-cpu): TQ1_0 weights served from a packed stream.
  *
- * Activated with XENO_B243=1. On the first mul_mat of a GGML_TYPE_TQ1_0 tensor:
+ * Activated with XENO_B243=1 (B243 layout) or XENO_B2=1 (B2 layout, wins if both).
+ * On the first mul_mat of a GGML_TYPE_TQ1_0 tensor:
  *   1. each 256-weight sub-block is dequantised with its scale forced to 1
  *      (llama.cpp's own dequantize_row_tq1_0), giving the trits 0..2,
- *   2. the trits are B243-packed row by row (5 trits/byte, digit n-major,
- *      rows padded to a 160 multiple; the byte is the 8-bit rescaled base-3
- *      encoding of xeno_b243.c, whose all-8-bit SIMD extraction is exact),
+ *   2. the trits are packed row by row - B243: 5 trits/byte, digit n-major,
+ *      rows padded to a 160 multiple; B2: 2 bits/trit, 4 planes per 32-byte
+ *      chunk, no padding (xeno_b2_pack of xeno_b243.c, shift-and-mask digits),
  *   3. the real per-256 scales are kept raw (f32 here).
  * mul_mat then quantises the activation to int8 per 256-block and accumulates
  * exact integer products per 32-wide digit plane; a plane never straddles a
  * 256 scale block (8 planes = 256 weights), so each block's scale is applied
- * exactly once - this is how the 160/256 misalignment is resolved.
+ * exactly once. XENO_B2=1 also reuses each weight chunk across 2 tokens
+ * (xeno_b2_gemv4q8_b2) so the weight stream is not re-read per token in prefill.
  *
  * The dot order differs from the stock kernel: logits agree up to float order.
  */
@@ -34,8 +36,10 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
 typedef struct {
     const void *key;
     size_t      rows, cols;
-    uint8_t    *stream;   /* rows x ceil(cols/160)*32 bytes */
+    uint8_t    *stream;   /* rows x ceil(cols/160)*32 bytes (B243 layout) */
     size_t      row_bytes;
+    uint8_t    *stream_b2; /* rows x cols/4 bytes (B2 layout, XENO_B2=1) */
+    size_t      row_bytes_b2;
     float      *scales;   /* rows x cols/256 */
 } xeno_b243_entry_t;
 
@@ -45,6 +49,7 @@ static _Atomic uint64_t g_calls = 0;
 static pthread_mutex_t  g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t   g_init_once = PTHREAD_ONCE_INIT;
 static int              g_enabled = 0;
+static int              g_b2 = 0; /* XENO_B2=1: serve from the B2 layout */
 
 static void xeno_b243_report(void) {
     size_t n = atomic_load(&g_n_entries);
@@ -52,10 +57,12 @@ static void xeno_b243_report(void) {
     size_t raw_tot = 0, cmp_tot = 0;
     for (size_t i = 0; i < n; i++) {
         raw_tot += g_entries[i].rows * (g_entries[i].cols / 256u) * 54u; /* block_tq1_0 */
-        cmp_tot += g_entries[i].rows * g_entries[i].row_bytes + g_entries[i].rows * (g_entries[i].cols / 256u) * sizeof(float);
+        const size_t rb = g_b2 ? g_entries[i].row_bytes_b2 : g_entries[i].row_bytes;
+        cmp_tot += g_entries[i].rows * rb + g_entries[i].rows * (g_entries[i].cols / 256u) * sizeof(float);
     }
     fprintf(stderr,
-            "[XENO-B243] Packed %zu TQ1_0 tensors: %.2f MiB -> %.2f MiB (%.2f%%) | mul_mat_calls=%llu\n",
+            "[XENO-%s] Packed %zu TQ1_0 tensors: %.2f MiB -> %.2f MiB (%.2f%%) | mul_mat_calls=%llu\n",
+            g_b2 ? "B2" : "B243",
             n, (double)raw_tot / 1048576.0, (double)cmp_tot / 1048576.0,
             raw_tot ? 100.0 * (double)cmp_tot / (double)raw_tot : 0.0,
             (unsigned long long)atomic_load(&g_calls));
@@ -63,7 +70,9 @@ static void xeno_b243_report(void) {
 
 static void xeno_b243_init(void) {
     const char *e = getenv("XENO_B243");
-    g_enabled = (e && e[0] == '1') ? 1 : 0;
+    const char *b = getenv("XENO_B2");
+    g_enabled = ((e && e[0] == '1') || (b && b[0] == '1')) ? 1 : 0;
+    g_b2 = (b && b[0] == '1') ? 1 : 0;
     if (g_enabled) atexit(xeno_b243_report);
 }
 
@@ -89,8 +98,9 @@ static const xeno_b243_entry_t *xeno_b243_get_or_pack(const void *data, size_t r
     uint8_t *trits = (uint8_t *)malloc(row_pad);
     float *scales = (float *)malloc(rows * nblk * sizeof(float));
     uint8_t *stream = (uint8_t *)malloc(rows * ngrp * 32);
-    if (!trits || !scales || !stream) {
-        free(trits); free(scales); free(stream);
+    uint8_t *stream_b2 = g_b2 ? (uint8_t *)malloc(rows * (cols / 4u)) : NULL;
+    if (!trits || !scales || !stream || (g_b2 && !stream_b2)) {
+        free(trits); free(scales); free(stream); free(stream_b2);
         pthread_mutex_unlock(&g_mu);
         return NULL;
     }
@@ -110,6 +120,7 @@ static const xeno_b243_entry_t *xeno_b243_get_or_pack(const void *data, size_t r
             }
         }
         xeno_b243_pack(trits, row_pad, stream + r * ngrp * 32);
+        if (g_b2) xeno_b2_pack(trits, cols, stream_b2 + r * (cols / 4u));
     }
     free(trits);
 
@@ -118,6 +129,8 @@ static const xeno_b243_entry_t *xeno_b243_get_or_pack(const void *data, size_t r
     g_entries[n].cols = cols;
     g_entries[n].stream = stream;
     g_entries[n].row_bytes = ngrp * 32;
+    g_entries[n].stream_b2 = stream_b2;
+    g_entries[n].row_bytes_b2 = g_b2 ? (cols / 4u) : 0;
     g_entries[n].scales = scales;
     atomic_store_explicit(&g_n_entries, n + 1u, memory_order_release);
     pthread_mutex_unlock(&g_mu);
@@ -154,6 +167,50 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
     if (debug < 0) { const char *ev = getenv("XENO_B243_DEBUG"); debug = (ev && ev[0] == '1'); }
     if (debug) fprintf(stderr, "[B243-DEBUG] mul_mat rows=%zu cols=%zu batch=%zu ith=%zu/%zu\n",
                        rows, cols, batch, ith, nth);
+    if (g_b2) {
+        const size_t nblk = cols / 256u;
+        int8_t *q8a = (int8_t *)malloc((size_t)batch * cols);
+        float *d8a = (float *)malloc((size_t)batch * nblk * sizeof(float));
+        int32_t *bsa = (int32_t *)malloc((size_t)batch * nblk * sizeof(int32_t));
+        if (!q8a || !d8a || !bsa) { free(q8a); free(d8a); free(bsa); return 0; }
+        for (size_t it = 0; it < batch; it++) {
+            const float *act = (const float *)((const char *)src1->data + it * src1->nb[1]);
+            xeno_b243_quant_act(act, cols, q8a + it * cols, d8a + it * nblk);
+            xeno_b243_block_sums(q8a + it * cols, cols, bsa + it * nblk);
+        }
+        const size_t out_rows = dst->nb[1] / 4u; /* floats per token column of dst */
+        size_t it = 0;
+        while (it < batch) {
+            float *out = (float *)((char *)dst->data + it * dst->nb[1]);
+            size_t r = r0;
+            size_t nt = batch - it; if (nt > 2) nt = 2;
+            for (; r + 3 < r1; r += 4) {
+                float *otok = (float *)((char *)dst->data + it * dst->nb[1]) + r;
+                xeno_b2_gemv4q8_b2(e->stream_b2 + r * e->row_bytes_b2, e->row_bytes_b2,
+                                    q8a + it * cols, cols,
+                                    d8a + it * nblk, bsa + it * nblk, nblk,
+                                    e->scales + r * (e->cols / 256u), cols,
+                                    nt, otok, out_rows);
+            }
+            for (; r < r1; r++)
+                out[r] = xeno_b2_dotq8_avx2(e->stream_b2 + r * e->row_bytes_b2, q8a + it * cols,
+                                            d8a + it * nblk, bsa + it * nblk,
+                                            e->scales + r * (e->cols / 256u), cols);
+            if (debug && it == 0 && r0 < r1) { /* naive: full decode + scaled dense dot */
+                uint8_t *trits = (uint8_t *)malloc(cols);
+                float naive = 0;
+                xeno_b2_unpack(e->stream_b2 + r0 * e->row_bytes_b2, cols, trits);
+                const float *act0 = (const float *)((const char *)src1->data);
+                for (size_t i = 0; i < cols; i++)
+                    naive += ((float)trits[i] - 1.0f) * e->scales[r0 * (cols / 256) + i / 256] * act0[i];
+                fprintf(stderr, "[B243-DEBUG] row %zu fast %.6f naive %.6f\n", r0, out[r0], naive);
+                free(trits);
+            }
+            it += nt;
+        }
+        free(q8a); free(d8a); free(bsa);
+        return 1;
+    }
     for (size_t it = 0; it < batch; it++) {
         const float *act = (const float *)((const char *)src1->data + it * src1->nb[1]);
         float *out = (float *)((char *)dst->data + it * dst->nb[1]);
