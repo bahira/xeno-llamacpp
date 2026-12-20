@@ -124,68 +124,6 @@ static const xeno_b243_entry_t *xeno_b243_get_or_pack(const void *data, size_t r
     return &g_entries[n];
 }
 
-/* tail (fewer than 4 rows left): exact scalar dot, weight and act scale per block */
-static float xeno_b243_row_dot_tail(const xeno_b243_entry_t *e, size_t r,
-                                    const int8_t *q8, const float *d8) {
-    const uint8_t *pk = e->stream + r * e->row_bytes;
-    const float *sc = e->scales + r * (e->cols / 256u);
-    uint8_t trits[B243_GROUP];
-    float acc = 0;
-    int64_t run = 0;
-    const uint32_t nplanes = (uint32_t)e->cols / 32u;
-    for (uint32_t p = 0; p < nplanes; p++) {
-        if (p && p % 8u == 0) {
-            acc += (float)run * d8[p / 8u - 1u] * sc[p / 8u - 1u];
-            run = 0;
-        }
-        if (p % 5u == 0) xeno_b243_unpack(pk + (p / 5u) * 32u, B243_GROUP, trits);
-        const uint8_t *tp = trits + (p % 5u) * 32u;
-        for (uint32_t i = 0; i < 32; i++) run += ((int)tp[i] - 1) * (int)q8[p * 32u + i];
-    }
-    acc += (float)run * d8[nplanes / 8u - 1u] * sc[nplanes / 8u - 1u];
-    return acc;
-}
-
-/* four rows at once: the activation q8 vectors are loaded once for all four */
-static void xeno_b243_row_dot4(const xeno_b243_entry_t *e, size_t r,
-                               const int8_t *q8, const float *d8, const int32_t *bs,
-                               float out[4]) {
-    const __m256i one16 = _mm256_set1_epi16(1);
-    const uint8_t *pk = e->stream + r * e->row_bytes;
-    const uint32_t nplanes = (uint32_t)e->cols / 32u;
-    const float *sc = e->scales + r * (e->cols / 256u);
-    __m256i acc[4];
-    float f[4] = {0, 0, 0, 0};
-    for (int i = 0; i < 4; i++) acc[i] = _mm256_setzero_si256();
-    __m256i x[4];
-    for (int i = 0; i < 4; i++) x[i] = _mm256_setzero_si256();
-    for (uint32_t p = 0; p < nplanes; p++) {
-        if (p % 5u == 0)
-            for (int i = 0; i < 4; i++)
-                x[i] = _mm256_loadu_si256((const __m256i *)(pk + (size_t)i * e->row_bytes + (p / 5u) * 32u));
-        if (p && p % 8u == 0) {
-            const uint32_t blk = p / 8u - 1u;
-            for (int i = 0; i < 4; i++) {
-                f[i] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[i], one16)) - bs[blk]) *
-                        d8[blk] * sc[(size_t)i * (e->cols / 256u) + blk];
-                acc[i] = _mm256_setzero_si256();
-            }
-        }
-        const __m256i qy = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
-        for (int i = 0; i < 4; i++) {
-            acc[i] = _mm256_add_epi16(acc[i], _mm256_maddubs_epi16(b243_field(x[i]), qy));
-            if (p % 5u != 4u) x[i] = b243_mul3(x[i]);
-        }
-    }
-    {
-        const uint32_t blk = (nplanes - 1u) / 8u;
-        for (int i = 0; i < 4; i++)
-            f[i] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[i], one16)) - bs[blk]) *
-                    d8[blk] * sc[(size_t)i * (e->cols / 256u) + blk];
-    }
-    for (int i = 0; i < 4; i++) out[i] = f[i];
-}
-
 int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tensor *dst) {
     pthread_once(&g_init_once, xeno_b243_init);
     if (!g_enabled || params->use_ref) return 0;
@@ -222,12 +160,15 @@ int xeno_b243_mul_mat(const struct ggml_compute_params *params, struct ggml_tens
         xeno_b243_quant_act(act, cols, q8, d8);
         xeno_b243_block_sums(q8, cols, bs);
         size_t r = r0;
-        for (; r + 3 < r1; r += 4) {
-            float o4[4];
-            xeno_b243_row_dot4(e, r, q8, d8, bs, o4);
-            for (int i = 0; i < 4; i++) out[r + i] = o4[i];
+        for (; r + 7 < r1; r += 8) {
+            float o8[8];
+            xeno_b243_gemv8q8(e->stream + r * e->row_bytes, e->row_bytes, q8, d8, bs,
+                              e->scales + r * (e->cols / 256u), e->cols, o8);
+            for (int i = 0; i < 8; i++) out[r + i] = o8[i];
         }
-        for (; r < r1; r++) out[r] = xeno_b243_row_dot_tail(e, r, q8, d8);
+        for (; r < r1; r++)
+            out[r] = xeno_b243_dotq8_avx2(e->stream + r * e->row_bytes, q8, d8, bs,
+                                         e->scales + r * (e->cols / 256u), e->cols);
         if (debug && it == 0 && r0 < r1) { /* naive: full decode + scaled dense dot */
             uint8_t *trits = (uint8_t *)malloc((e->row_bytes / 32) * B243_GROUP);
             float naive = 0;

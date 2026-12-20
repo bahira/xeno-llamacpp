@@ -259,7 +259,7 @@ float xeno_b243_dotq8(const uint8_t *in, const int8_t *q8, const float *d8, size
 /* AVX2 int8 dot, one row: maddubs on the 8-bit digit fields; the field's +1
  * offset is removed per 256-block with the block sums of q8 (bs). */
 float xeno_b243_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8,
-                          const int32_t *bs, size_t n) {
+                          const int32_t *bs, const float *wsc, size_t n) {
 #if defined(__AVX2__)
     const __m256i one16 = _mm256_set1_epi16(1);
     __m256i acc = _mm256_setzero_si256();
@@ -270,7 +270,8 @@ float xeno_b243_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8,
         if (p % 5u == 0) x = _mm256_loadu_si256((const __m256i *)(in + (p / 5u) * 32u));
         if (p && p % 8u == 0) { /* flush the finished scale block */
             const uint32_t blk = p / 8u - 1u;
-            accf += (float)(b243_hsum_i32(_mm256_madd_epi16(acc, one16)) - bs[blk]) * d8[blk];
+            accf += (float)(b243_hsum_i32(_mm256_madd_epi16(acc, one16)) - bs[blk]) * d8[blk] *
+                    (wsc ? wsc[blk] : 1.0f);
             acc = _mm256_setzero_si256();
         }
         const __m256i qy = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
@@ -279,20 +280,23 @@ float xeno_b243_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8,
     }
     { /* the never-flushed tail */
         const uint32_t blk = (nplanes - 1u) / 8u;
-        accf += (float)(b243_hsum_i32(_mm256_madd_epi16(acc, one16)) - bs[blk]) * d8[blk];
+        accf += (float)(b243_hsum_i32(_mm256_madd_epi16(acc, one16)) - bs[blk]) * d8[blk] *
+                (wsc ? wsc[blk] : 1.0f);
     }
     return accf;
 #else
     (void)bs;
+    (void)wsc;
     return xeno_b243_dotq8(in, q8, d8, n);
 #endif
 }
 
 /* int8 activation path, 2 rows sharing the act q8 loads. */
 void xeno_b243_gemv2q8(const uint8_t *in, size_t stride, const int8_t *q8, const float *d8,
-                      const int32_t *bs, size_t n, float out[2]) {
+                      const int32_t *bs, const float *wsc, size_t n, float out[2]) {
 #if defined(__AVX2__)
     const __m256i one16 = _mm256_set1_epi16(1);
+    const size_t nblk = n / 256u;
     __m256i acca = _mm256_setzero_si256(), accb = _mm256_setzero_si256();
     float fa = 0, fb = 0;
     const uint32_t nplanes = (uint32_t)(n / 32u);
@@ -304,8 +308,10 @@ void xeno_b243_gemv2q8(const uint8_t *in, size_t stride, const int8_t *q8, const
         }
         if (p && p % 8u == 0) { /* flush the finished 256-weight scale block */
             const uint32_t blk = p / 8u - 1u;
-            fa += (float)(b243_hsum_i32(_mm256_madd_epi16(acca, one16)) - bs[blk]) * d8[blk];
-            fb += (float)(b243_hsum_i32(_mm256_madd_epi16(accb, one16)) - bs[blk]) * d8[blk];
+            fa += (float)(b243_hsum_i32(_mm256_madd_epi16(acca, one16)) - bs[blk]) * d8[blk] *
+                  (wsc ? wsc[blk] : 1.0f);
+            fb += (float)(b243_hsum_i32(_mm256_madd_epi16(accb, one16)) - bs[blk]) * d8[blk] *
+                  (wsc ? wsc[nblk + blk] : 1.0f);
             acca = _mm256_setzero_si256();
             accb = _mm256_setzero_si256();
         }
@@ -316,13 +322,16 @@ void xeno_b243_gemv2q8(const uint8_t *in, size_t stride, const int8_t *q8, const
     }
     { /* the never-flushed tail */
         const uint32_t blk = (nplanes - 1u) / 8u;
-        fa += (float)(b243_hsum_i32(_mm256_madd_epi16(acca, one16)) - bs[blk]) * d8[blk];
-        fb += (float)(b243_hsum_i32(_mm256_madd_epi16(accb, one16)) - bs[blk]) * d8[blk];
+        fa += (float)(b243_hsum_i32(_mm256_madd_epi16(acca, one16)) - bs[blk]) * d8[blk] *
+              (wsc ? wsc[blk] : 1.0f);
+        fb += (float)(b243_hsum_i32(_mm256_madd_epi16(accb, one16)) - bs[blk]) * d8[blk] *
+              (wsc ? wsc[nblk + blk] : 1.0f);
     }
     out[0] = fa;
     out[1] = fb;
 #else
     (void)bs;
+    (void)wsc;
     out[0] = xeno_b243_dotq8(in, q8, d8, n);
     out[1] = xeno_b243_dotq8(in + stride, q8, d8, n);
 #endif
@@ -330,9 +339,10 @@ void xeno_b243_gemv2q8(const uint8_t *in, size_t stride, const int8_t *q8, const
 
 /* int8 activation path, 4 rows sharing the act q8 loads - the hook's kernel. */
 void xeno_b243_gemv4q8(const uint8_t *in, size_t stride, const int8_t *q8, const float *d8,
-                      const int32_t *bs, size_t n, float out[4]) {
+                      const int32_t *bs, const float *wsc, size_t n, float out[4]) {
 #if defined(__AVX2__)
     const __m256i one16 = _mm256_set1_epi16(1);
+    const size_t nblk = n / 256u;
     __m256i acc[4];
     float f[4] = {0, 0, 0, 0};
     for (int r = 0; r < 4; r++) acc[r] = _mm256_setzero_si256();
@@ -346,7 +356,8 @@ void xeno_b243_gemv4q8(const uint8_t *in, size_t stride, const int8_t *q8, const
         if (p && p % 8u == 0) {
             const uint32_t blk = p / 8u - 1u;
             for (int r = 0; r < 4; r++) {
-                f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk];
+                f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk] *
+                        (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
                 acc[r] = _mm256_setzero_si256();
             }
         }
@@ -359,20 +370,23 @@ void xeno_b243_gemv4q8(const uint8_t *in, size_t stride, const int8_t *q8, const
     {
         const uint32_t blk = (nplanes - 1u) / 8u;
         for (int r = 0; r < 4; r++)
-            f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk];
+            f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk] *
+                    (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
     }
     for (int r = 0; r < 4; r++) out[r] = f[r];
 #else
     (void)bs;
+    (void)wsc;
     for (int r = 0; r < 4; r++) out[r] = xeno_b243_dotq8(in + (size_t)r * stride, q8, d8, n);
 #endif
 }
 
 /* int8 activation path, 8 rows sharing the act q8 loads - the next doubling. */
 void xeno_b243_gemv8q8(const uint8_t *in, size_t stride, const int8_t *q8, const float *d8,
-                      const int32_t *bs, size_t n, float out[8]) {
+                      const int32_t *bs, const float *wsc, size_t n, float out[8]) {
 #if defined(__AVX2__)
     const __m256i one16 = _mm256_set1_epi16(1);
+    const size_t nblk = n / 256u;
     __m256i acc[8];
     float f[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int r = 0; r < 8; r++) acc[r] = _mm256_setzero_si256();
@@ -386,7 +400,8 @@ void xeno_b243_gemv8q8(const uint8_t *in, size_t stride, const int8_t *q8, const
         if (p && p % 8u == 0) {
             const uint32_t blk = p / 8u - 1u;
             for (int r = 0; r < 8; r++) {
-                f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk];
+                f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk] *
+                        (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
                 acc[r] = _mm256_setzero_si256();
             }
         }
@@ -399,11 +414,13 @@ void xeno_b243_gemv8q8(const uint8_t *in, size_t stride, const int8_t *q8, const
     {
         const uint32_t blk = (nplanes - 1u) / 8u;
         for (int r = 0; r < 8; r++)
-            f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk];
+            f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk] *
+                    (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
     }
     for (int r = 0; r < 8; r++) out[r] = f[r];
 #else
     (void)bs;
+    (void)wsc;
     for (int r = 0; r < 8; r++) out[r] = xeno_b243_dotq8(in + (size_t)r * stride, q8, d8, n);
 #endif
 }
@@ -473,16 +490,16 @@ static int selftest(void) {
         xeno_b243_quant_act(act, n, q8, d8);
         xeno_b243_block_sums(q8, n, bs);
         float rq = xeno_b243_dotq8(pk, q8, d8, n);
-        float aq = xeno_b243_dotq8_avx2(pk, q8, d8, bs, n);
+        float aq = xeno_b243_dotq8_avx2(pk, q8, d8, bs, NULL, n);
         double relq = fabs((double)aq - rq) / (fabs(rq) + 1e-30);
         printf("dotq8 ref %.6f | avx2 %.6f | rel %.3e %s\n", rq, aq, relq, relq < 1e-5 ? "OK" : "FAIL");
         if (!(relq < 1e-5)) fails++;
         uint8_t *pk4r = malloc(8 * n / 5 + 64);
         for (int r = 0; r < 8; r++) memcpy(pk4r + (size_t)r * n / 5, pk, n / 5);
         float g2[2], g4[4], g8[8];
-        xeno_b243_gemv2q8(pk4r, n / 5, q8, d8, bs, n, g2);
-        xeno_b243_gemv4q8(pk4r, n / 5, q8, d8, bs, n, g4);
-        xeno_b243_gemv8q8(pk4r, n / 5, q8, d8, bs, n, g8);
+        xeno_b243_gemv2q8(pk4r, n / 5, q8, d8, bs, NULL, n, g2);
+        xeno_b243_gemv4q8(pk4r, n / 5, q8, d8, bs, NULL, n, g4);
+        xeno_b243_gemv8q8(pk4r, n / 5, q8, d8, bs, NULL, n, g8);
         double worst = 0;
         for (int r = 0; r < 2; r++) {
             double q = fabs((double)g2[r] - rq) / (fabs(rq) + 1e-30);
@@ -498,6 +515,25 @@ static int selftest(void) {
         }
         printf("gemv2q8/gemv4q8/gemv8q8 worst rel %.3e %s\n", worst, worst < 1e-5 ? "OK" : "FAIL");
         if (!(worst < 1e-5)) fails++;
+        { /* wsc is per row and per block: doubling one block of row 1 doubles its contribution */
+            const size_t nblk = n / 256, k0 = nblk / 3;
+            int8_t *q8z = calloc(n, 1);
+            int32_t *bsz = calloc(nblk, sizeof(int32_t));
+            float *w1 = malloc(2 * nblk * sizeof(float)), *w2 = malloc(2 * nblk * sizeof(float));
+            float r1[2], r2[2];
+            memcpy(q8z + k0 * 256, q8 + k0 * 256, 256);
+            xeno_b243_block_sums(q8z, n, bsz);
+            for (size_t k = 0; k < 2 * nblk; k++) w1[k] = w2[k] = 1.0f;
+            w2[nblk + k0] = 2.0f;
+            xeno_b243_gemv2q8(pk4r, n / 5, q8z, d8, bsz, w1, n, r1);
+            xeno_b243_gemv2q8(pk4r, n / 5, q8z, d8, bsz, w2, n, r2);
+            const int okw = fabsf(r2[0] - r1[0]) < 1e-5f * (fabsf(r1[0]) + 1e-30f) &&
+                            fabsf(r2[1] - 2.0f * r1[1]) < 1e-5f * (fabsf(r1[1]) + 1e-30f) &&
+                            fabsf(r1[0] - r1[1]) < 1e-5f * (fabsf(r1[0]) + 1e-30f);
+            printf("wsc per row x block: %s\n", okw ? "OK" : "FAIL");
+            if (!okw) fails++;
+            free(q8z); free(bsz); free(w1); free(w2);
+        }
         free(pk4r);
         free(q8); free(d8); free(bs);
     }
@@ -570,19 +606,19 @@ static int bench(void) {
         double tg4 = now_cpu() - t0;
         if (tg4 < best_g4) best_g4 = tg4;
         t0 = now_cpu();
-        rq = xeno_b243_dotq8_avx2(pk, q8, d8, bs, n);
+        rq = xeno_b243_dotq8_avx2(pk, q8, d8, bs, NULL, n);
         double tq = now_cpu() - t0;
         if (tq < best_q) best_q = tq;
         t0 = now_cpu();
-        xeno_b243_gemv2q8(pk4, n / 5, q8, d8, bs, n, rq2);
+        xeno_b243_gemv2q8(pk4, n / 5, q8, d8, bs, NULL, n, rq2);
         double tq2 = now_cpu() - t0;
         if (tq2 < best_q2) best_q2 = tq2;
         t0 = now_cpu();
-        xeno_b243_gemv4q8(pk4, n / 5, q8, d8, bs, n, rq4);
+        xeno_b243_gemv4q8(pk4, n / 5, q8, d8, bs, NULL, n, rq4);
         double tq4 = now_cpu() - t0;
         if (tq4 < best_q4) best_q4 = tq4;
         t0 = now_cpu();
-        xeno_b243_gemv8q8(pk4, n / 5, q8, d8, bs, n, rq8);
+        xeno_b243_gemv8q8(pk4, n / 5, q8, d8, bs, NULL, n, rq8);
         double tq8 = now_cpu() - t0;
         if (tq8 < best_q8) best_q8 = tq8;
     }
