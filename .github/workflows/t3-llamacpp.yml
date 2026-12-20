@@ -91,6 +91,12 @@ jobs:
         run: |
           XENO_SPEAR_SOFTMAX=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -p 16 -n 8 -r 3 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-spear.log"
+      - name: Perplexity with -fa off (the only path where the softmax hook can engage)
+        run: |
+          /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" -fa off 2>&1 | grep 'Final estimate' | sed 's/^/[stock -fa off] /' | tee "$GITHUB_WORKSPACE/t3-results/ppl-faoff.log"
+          XENO_SPEAR_SOFTMAX=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" -fa off 2>&1 | grep 'Final estimate' | sed 's/^/[spear -fa off] /' | tee -a "$GITHUB_WORKSPACE/t3-results/ppl-faoff.log"
       - name: Summary (the comparable lines)
         run: |
           {
