@@ -109,6 +109,7 @@ void xeno_kv_aging_accum(const struct ggml_compute_params * params, struct ggml_
     if (ne00 <= 0) return;
     ensure((int) ne00);
     g_engaged = 1;
+    { static int dbg5 = -1; if (dbg5 < 0) { const char *ev = getenv("XENO_KV_EVICT_DEBUG"); dbg5 = (ev && ev[0] == 49); } if (dbg5) fprintf(stderr, "[XENO-KV] accum engaged ne00=%lld n_cells=%d src2=%p\n", (long long)ne00, xeno_kv_n_cells, (void*)dst->src[2]); }
 
     const int64_t ne01 = dst->ne[1], ne02 = dst->ne[2], ne03 = dst->ne[3];
     const size_t nb1 = (size_t) dst->nb[1], nb2 = (size_t) dst->nb[2], nb3 = (size_t) dst->nb[3];
