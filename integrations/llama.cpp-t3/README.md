@@ -7,7 +7,7 @@ Two hooks serve `TQ1_0` weights from a XENO stream inside
 | hook | env | format | measured (CI) |
 |---|---|---|---|
 | `xeno_t3_ggml_hook.c` | `XENO_T3=1` | entropy stream (1.56 b/w) | pp16 0.036x, tg8 0.153x of stock, 49.1 % RAM |
-| `xeno_b243_ggml_hook.c` | `XENO_B243=1` | fixed-rate SIMD stream (1.6 b/w) | see docs/VERIFIED.md |
+| `xeno_b243_ggml_hook.c` | `XENO_B243=1` | fixed-rate SIMD stream (1.6 b/w) | PPL parity, pp16 1.03x, tg8 1.50x of stock (run 50562706046); see docs/VERIFIED.md |
 
 Both repack a `GGML_TYPE_TQ1_0` tensor once (llama.cpp's own
 `dequantize_row_tq1_0` with the scale forced to 1 gives the trits; the real
@@ -27,8 +27,9 @@ without realigning the stream. The activation is quantised to int8 per
   logits agree only up to float summation order: verify with perplexity and
   greedy output, not bit-exactness.
 - The T3 decoder is ~150x slower than a raw weight read on the runner; B243's
-  kernel is much faster (see `docs/TERNARY_ENTROPY_CODEC.md`) but has not yet
-  been proven faster than llama.cpp's stock kernel.
+  4-row int8 kernel measured 1.03x (pp16) and 1.50x (tg8) of llama.cpp's stock
+  `vec_dot_tq1_0_q8_K` kernel in the same run (50562706046), at 104 % of its
+  RAM - a speed win, not a size one.
 
 ## Apply
 

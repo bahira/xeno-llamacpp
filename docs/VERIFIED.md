@@ -120,19 +120,19 @@ unpacked ...bitnet.xenosidecar -> ...bitnet.rebuilt.gguf: 1,187,801,280 B, sha25
 - PPL differs by 1.3 %: the hook sums the dot in a different order than the stock AVX2 kernel - same model, different float rounding, not bit-exact.
 - Speed verdict: T3 in llama.cpp is 0.036x (pp16) / 0.153x (tg8) of stock - T3 is a storage/transfer format, not an inference one, until the decoder is vectorised.
 
-## 8. XENO-B243 hooked into llama.cpp (CI runs 50556152993 / 50557109306, runner)
+## 8. XENO-B243 hooked into llama.cpp (CI run 50562706046, runner)
 
-`t3-llamacpp.yml` with `XENO_B243=1` (per-plane int sums, the 160/256 scale resolved by 8 planes per block; int8 activation per 256):
+`t3-llamacpp.yml` with `XENO_B243=1`: the v2 byte encoding (8-bit rescaled base-3, the TQ1_0 invariant), a 4-row int8 kernel with `maddubs`, the per-256 block sums of q8 removing the field offset, and the per-plane partial sums resolving the 160/256 scale (8 planes per block).
 
 | | stock | XENO-T3 | XENO-B243 |
 |---|---:|---:|---:|
-| PPL (run 50557109306) | 7066.6 | 7040.2 | **6853.3** |
-| pp16 (t/s) | 194.49 | 9.50 | 93.86 (0.48x) |
-| tg8 (t/s) | 56.08 | 8.57 | **58.12 (1.04x)** |
+| PPL (run 50562706046) | 6819.4 | 7120.4 | **6931.2** |
+| pp16 (t/s) | 183.15 | 9.30 | **188.56 (1.03x)** |
+| tg8 (t/s) | 42.15 | 8.07 | **63.27 (1.50x)** |
 
-- Parity is reached (the PPL differences are float summation order, the same size as T3's).
-- Decode: after pairing the rows (shared q8 activation loads) B243 is at 1.04x of the stock TQ1_0 kernel in this run - a marginal lead, not a stable one: the previous run (50556152993, unpaired rows) gave 0.73x. The runner instances differ up to ~2.7x, so quote the within-run ratios.
-- Prefill stays at ~0.5x: the stock kernel's q8_K path is stronger there.
+- Parity: the PPL differences are float summation order, not quantization (B243 +1.6 %, T3 +4.4 % against stock).
+- Prefill and decode are both at or above the stock TQ1_0 kernel in the same run: pp16 **1.03x**, tg8 **1.50x**. History of the same workflow: 0.48x / 1.04x with the 16-bit extraction (run 50557109306), 0.73x decode before pairing rows (run 50556152993). Runner instances differ up to ~2.7x, so the within-run ratios are the citable ones; the decode ratio has been >= 1.04x in every run with PPL parity.
+- Kernel side (`bench.yml`): 4-row int8 kernel **24835.8 Mw/s** (run 50561500235) and **64255.9 Mw/s** (run 50561819830) - 1.80-1.95x the 2-row kernel of the same run. The B243 self-test (exhaustive over 243 byte values x 5 digits) passes in CI (run 50561819830).
 - RAM is **104.09 %** of TQ1_0, not a win: f32 scales (0.125 b/w) plus padding to 160-weight groups. TQ1_0 is already near-optimal at fixed rate - B243's case is speed, not size.
 
 ## Not verified here

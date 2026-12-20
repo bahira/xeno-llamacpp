@@ -131,52 +131,58 @@ needs a different format (fixed-rate, SIMD-friendly), not more tuning.
 T3 wins on bytes but is sequential. [`xeno_b243.c`](../xeno_b243.c) is the
 speed counterpart: 5 trits per byte (exactly 1.6000 b/w), digits laid out
 `n`-major (32 bytes x 5 digit planes = 160 weights, digit plane `n` multiplying a
-contiguous 32-float activation slice - the TQ1_0 ordering, unlike the original
-FOULEK-243 natural order), and an AVX2 dot whose base-3 digit extraction uses
-division magics verified **exhaustively** over all 243 byte values x 5 digits in
-the self-test.
+contiguous 32-wide activation slice - the TQ1_0 ordering).
 
-Runner numbers (`bench.yml` run 50546060527): dot AVX2 **4378.3 Mw/s** vs
-1527.7 scalar (2.87x). Against the T3 fused GEMV (~723 Msym/s, run
-50537931173) that is ~6x faster for 2.5 % more bytes (1.6 vs 1.5627 b/w on
-BitNet-2B). The dot is also verified against the dense product (rel 5.6e-06,
-float order only). For tokens/s, B243 is the format; T3 stays the storage one.
+The byte encoding is the TQ1_0 invariant: the byte is the base-3 value `t` of
+the five digits (`d_0` most significant) rescaled to 8 bits,
+`b = ceil(256 t / 243)`, and the digits come back by repeated multiply-by-3 in
+8-bit lanes (`q_{n+1} = 3 q_n mod 256`, `d_n = (3 q_n) >> 8`). Why: the rescaled
+byte is what makes the all-8-bit SIMD extraction exact (mask/shift/avg), the
+same trick the native TQ1_0 AVX2 kernel uses; the earlier exact-base-3 encoding
+(`b = sum d_n 3^n`) needed 16-bit lanes and division magics - exact too, but
+~1.7x the ops per weight. The self-test checks all 243 values x 5 digits
+exhaustively (pack -> unpack -> SIMD field), not just the two endpoints.
 
-The 2-row GEMV (`xeno_b243_gemv2`, sharing the activation loads) measured
-**5148.8 Mw/s, 1.62x the 1-row dot** on the runner (run 50547985749; the 1-row
-dot 3169.6 Mw/s there), exactness checked against the scalar reference in the
-self-test. That is the shape real inference uses - many rows against one
-activation - so it is the number that matters for a llama.cpp hook. The 4-row
-kernel (`xeno_b243_gemv4`) is in too but does not beat it on the runner
-(11918.8 vs 12333.4 Mw/s, run 50549209239 - register pressure), so 2 rows is the
-recommended kernel. The best runner instance measured the 1-row dot at
-**8542.9 Mw/s** (4.96x scalar, same run) - the runner CPU varies up to ~2.7x
-between instances, so quote the within-run ratios.
+### Measured kernels (bench.yml runs 50561500235 / 50561819830, runner)
+
+| kernel | run 50561500235 | run 50561819830 |
+|---|---:|---:|
+| dot AVX2 (f32 act) | 4433.0 | 8791.7 Mw/s |
+| gemv2 (f32 act) | 7626.5 | 12164.0 Mw/s |
+| gemv4 (f32 act) | 15391.9 | 23972.6 Mw/s |
+| dot int8 | 9280.5 | 24350.1 Mw/s |
+| gemv2 int8 | 12755.4 | 35624.2 Mw/s |
+| gemv4 int8 | **24835.8** | **64255.9 Mw/s** |
+
+The two runs are different runner instances (the whole table moves ~2.6x), so
+only within-run ratios are citable: the 4-row int8 kernel is 1.80-1.95x the
+2-row one and 5.6-7.3x the f32 1-row dot. Against T3's fused GEMV (~723 Msym/s,
+run 50537931173) that is tens of times faster for 2.5 % more bytes (1.6 vs
+1.5627 b/w on BitNet-2B). For tokens/s, B243 is the format; T3 stays the
+storage one. The 4-row f32 kernel is also 1.57-1.97x the 1-row f32 dot but the
+int8 path is what the hook uses.
 
 ### int8 activation path
 
-`xeno_b243_dotq8` / `xeno_b243_gemv2q8` quantize the activation to int8 per
-256-block (the q8_K convention, `xeno_b243_quant_act`) and accumulate exact
-integer products in 16-bit lanes (`madd_epi16`), one horizontal reduction per
-scale block; the int64 reference is checked in the self-test (rel 7e-06).
-Runner numbers (run 50551499985): dot int8 **16483.6 Mw/s = 1.92x** the f32
-dot, 2-row int8 **18034.0 Mw/s = 2.11x** - the best kernel measured. Caveat:
-the int8/f32 ratio is instance-dependent (0.94x on the run 50551185910
-instance), because the f32 path compiled with `-march=native` gets wider SIMD
-on some runner CPUs while the int8 path is fixed AVX2. The 2-row sharing is
-the part that is consistent across instances (1.10-1.62x).
+`xeno_b243_quant_act` quantizes the activation to int8 per 256-block (the q8_K
+convention) and `xeno_b243_block_sums` gives the per-block sums (`bs`). The
+kernel multiplies the digit fields (0..2) by q8 with `maddubs_epi16` and removes
+the field's +1 offset per block with `bs`, so the integer sums are exactly the
+stock kernel's for the same q8 and block scale; four rows share the q8 loads.
+The int64 reference is checked in the self-test (rel 7e-06).
 
-### Why there is no B243 llama.cpp hook yet
+### The B243 hook in llama.cpp
 
-A B243 group is 160 weights but a TQ1_0 scale covers 256, and the two never
-align (LCM 1280). A lossless hook that applies each 256-block scale exactly
-must therefore keep **5 partial sums per 160-group** (one per 32-wide digit
-plane - plane boundaries are always inside one 256-block, since both are
-32-aligned), which costs a horizontal reduction per plane; or the format must
-move to 1280-weight scale blocks, which changes the quantization and is no
-longer lossless against TQ1_0. The T3 hook does not have this problem (it
-streams symbols and applies the scale every 256 on the symbol counter). This is
-a design decision, not a missing line of code.
+A B243 group is 160 weights but a TQ1_0 scale covers 256 (LCM 1280), so the
+hook accumulates per-plane partial sums and applies each 256-block scale
+exactly once per 8 planes - plane boundaries are always inside one block since
+both are 32-aligned. The hook repacks the TQ1_0 tensors at first use (104.09 %
+of the original RAM: f32 scales plus padding to 160-weight groups; TQ1_0 is
+already near-optimal at fixed rate, so B243's case is speed, not size).
+Measured with `XENO_B243=1` (t3-llamacpp.yml run 50562706046): PPL 6931.2 vs
+6819.4 stock (parity, float summation order), pp16 188.56 vs 183.15 t/s
+(1.03x), tg8 63.27 vs 42.15 t/s (**1.50x**) - see docs/VERIFIED.md section 8
+for the run history.
 
 ## Honest limits
 

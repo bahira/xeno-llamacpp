@@ -368,6 +368,46 @@ void xeno_b243_gemv4q8(const uint8_t *in, size_t stride, const int8_t *q8, const
 #endif
 }
 
+/* int8 activation path, 8 rows sharing the act q8 loads - the next doubling. */
+void xeno_b243_gemv8q8(const uint8_t *in, size_t stride, const int8_t *q8, const float *d8,
+                      const int32_t *bs, size_t n, float out[8]) {
+#if defined(__AVX2__)
+    const __m256i one16 = _mm256_set1_epi16(1);
+    __m256i acc[8];
+    float f[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int r = 0; r < 8; r++) acc[r] = _mm256_setzero_si256();
+    const uint32_t nplanes = (uint32_t)(n / 32u);
+    __m256i x[8];
+    for (int r = 0; r < 8; r++) x[r] = _mm256_setzero_si256();
+    for (uint32_t p = 0; p < nplanes; p++) {
+        if (p % 5u == 0)
+            for (int r = 0; r < 8; r++)
+                x[r] = _mm256_loadu_si256((const __m256i *)(in + (size_t)r * stride + (p / 5u) * 32u));
+        if (p && p % 8u == 0) {
+            const uint32_t blk = p / 8u - 1u;
+            for (int r = 0; r < 8; r++) {
+                f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk];
+                acc[r] = _mm256_setzero_si256();
+            }
+        }
+        const __m256i qy = _mm256_loadu_si256((const __m256i *)(q8 + p * 32u));
+        for (int r = 0; r < 8; r++) {
+            acc[r] = _mm256_add_epi16(acc[r], _mm256_maddubs_epi16(b243_field(x[r]), qy));
+            if (p % 5u != 4u) x[r] = b243_mul3(x[r]);
+        }
+    }
+    {
+        const uint32_t blk = (nplanes - 1u) / 8u;
+        for (int r = 0; r < 8; r++)
+            f[r] += (float)(b243_hsum_i32(_mm256_madd_epi16(acc[r], one16)) - bs[blk]) * d8[blk];
+    }
+    for (int r = 0; r < 8; r++) out[r] = f[r];
+#else
+    (void)bs;
+    for (int r = 0; r < 8; r++) out[r] = xeno_b243_dotq8(in + (size_t)r * stride, q8, d8, n);
+#endif
+}
+
 /* ------------------------------- self-test ------------------------------- */
 
 #ifndef XENO_B243_NO_MAIN
@@ -437,11 +477,12 @@ static int selftest(void) {
         double relq = fabs((double)aq - rq) / (fabs(rq) + 1e-30);
         printf("dotq8 ref %.6f | avx2 %.6f | rel %.3e %s\n", rq, aq, relq, relq < 1e-5 ? "OK" : "FAIL");
         if (!(relq < 1e-5)) fails++;
-        uint8_t *pk4r = malloc(4 * n / 5 + 64);
-        for (int r = 0; r < 4; r++) memcpy(pk4r + (size_t)r * n / 5, pk, n / 5);
-        float g2[2], g4[4];
+        uint8_t *pk4r = malloc(8 * n / 5 + 64);
+        for (int r = 0; r < 8; r++) memcpy(pk4r + (size_t)r * n / 5, pk, n / 5);
+        float g2[2], g4[4], g8[8];
         xeno_b243_gemv2q8(pk4r, n / 5, q8, d8, bs, n, g2);
         xeno_b243_gemv4q8(pk4r, n / 5, q8, d8, bs, n, g4);
+        xeno_b243_gemv8q8(pk4r, n / 5, q8, d8, bs, n, g8);
         double worst = 0;
         for (int r = 0; r < 2; r++) {
             double q = fabs((double)g2[r] - rq) / (fabs(rq) + 1e-30);
@@ -451,7 +492,11 @@ static int selftest(void) {
             double q = fabs((double)g4[r] - rq) / (fabs(rq) + 1e-30);
             if (q > worst) worst = q;
         }
-        printf("gemv2q8/gemv4q8 worst rel %.3e %s\n", worst, worst < 1e-5 ? "OK" : "FAIL");
+        for (int r = 0; r < 8; r++) {
+            double q = fabs((double)g8[r] - rq) / (fabs(rq) + 1e-30);
+            if (q > worst) worst = q;
+        }
+        printf("gemv2q8/gemv4q8/gemv8q8 worst rel %.3e %s\n", worst, worst < 1e-5 ? "OK" : "FAIL");
         if (!(worst < 1e-5)) fails++;
         free(pk4r);
         free(q8); free(d8); free(bs);
@@ -498,10 +543,10 @@ static int bench(void) {
         act[i] = (float)((int)(next_u32() % 2001) - 1000) / 1000.0f;
     }
     size_t len = xeno_b243_pack(t, n, pk);
-    uint8_t *pk4 = malloc(4 * n / 5 + 64);
-    for (int r = 0; r < 4; r++) memcpy(pk4 + (size_t)r * n / 5, pk, n / 5);
-    double best_s = 1e9, best_a = 1e9, best_g = 1e9, best_g4 = 1e9, best_q = 1e9, best_q2 = 1e9, best_q4 = 1e9;
-    float rs = 0, ra = 0, ro[2] = {0, 0}, ro4[4] = {0, 0, 0, 0}, rq = 0, rq2[2] = {0, 0}, rq4[4] = {0, 0, 0, 0};
+    uint8_t *pk4 = malloc(8 * n / 5 + 64);
+    for (int r = 0; r < 8; r++) memcpy(pk4 + (size_t)r * n / 5, pk, n / 5);
+    double best_s = 1e9, best_a = 1e9, best_g = 1e9, best_g4 = 1e9, best_q = 1e9, best_q2 = 1e9, best_q4 = 1e9, best_q8 = 1e9;
+    float rs = 0, ra = 0, ro[2] = {0, 0}, ro4[4] = {0, 0, 0, 0}, rq = 0, rq2[2] = {0, 0}, rq4[4] = {0, 0, 0, 0}, rq8[8] = {0};
     int8_t *q8 = malloc(n);
     float *d8 = malloc((n / 256) * sizeof(float));
     int32_t *bs = malloc((n / 256) * sizeof(int32_t));
@@ -536,6 +581,10 @@ static int bench(void) {
         xeno_b243_gemv4q8(pk4, n / 5, q8, d8, bs, n, rq4);
         double tq4 = now_cpu() - t0;
         if (tq4 < best_q4) best_q4 = tq4;
+        t0 = now_cpu();
+        xeno_b243_gemv8q8(pk4, n / 5, q8, d8, bs, n, rq8);
+        double tq8 = now_cpu() - t0;
+        if (tq8 < best_q8) best_q8 = tq8;
     }
     printf("bench n=%zuM weights, B243 %.4f b/w (%zu B), min of 3:\n", n >> 20, (double)len * 8 / (double)n, len);
     printf("  dot scalar  %6.3f s  %7.1f Mw/s\n", best_s, n / best_s / 1e6);
@@ -551,6 +600,8 @@ static int bench(void) {
            best_q2, 2.0 * n / best_q2 / 1e6, best_a / (best_q2 / 2), rq2[0], rq2[1]);
     printf("  gemv4q8     %6.3f s  %7.1f Mw/s  (%.2fx the f32 dot, int8 + 4 rows)  results %.4f / %.4f\n",
            best_q4, 4.0 * n / best_q4 / 1e6, best_a / (best_q4 / 4), rq4[0], rq4[3]);
+    printf("  gemv8q8     %6.3f s  %7.1f Mw/s  (%.2fx the f32 dot, int8 + 8 rows)  results %.4f / %.4f\n",
+           best_q8, 8.0 * n / best_q8 / 1e6, best_a / (best_q8 / 8), rq8[0], rq8[7]);
     free(q8); free(d8); free(bs);
     free(pk4);
     free(t); free(pk); free(act);
