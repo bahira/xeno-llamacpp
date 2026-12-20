@@ -260,12 +260,12 @@ float xeno_b243_dotq8(const uint8_t *in, const int8_t *q8, const float *d8, size
  * and no madd widening. The block-sum correction is unchanged; the AVX2 path is
  * bit-identical by the 7/8-bit invariant the self-test checks. */
 #if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
-#define B243_ACC_ADD(acc, xf, qy) ((acc) = _mm256_dpbusd_epi32((acc), (xf), (qy)))
+#define B243_ACC_ADD(acc, xf, qy) _mm256_dpbusd_epi32((acc), (xf), (qy))
 #define B243_ACC_HSUM(acc)       b243_hsum_i32(acc)
 #define B243_ONE16_DECL()        /* none needed */
 #else
-#define B243_ACC_ADD(acc, xf, qy) ((acc) = _mm256_add_epi16((acc), _mm256_maddubs_epi16((xf), (qy))))
-#define B243_ACC_HSUM(acc)       b243_hsum_i32(_mm256_madd_epi16((acc), _mm256_set1_epi16(1)))
+#define B243_ACC_ADD(acc, xf, qy) _mm256_add_epi16((acc), _mm256_maddubs_epi16((xf), (qy)))
+#define B243_ACC_HSUM(acc)       b243_hsum_i32(_mm256_madd_epi16((acc), one16))
 #define B243_ONE16_DECL()        const __m256i one16 = _mm256_set1_epi16(1)
 #endif
 
