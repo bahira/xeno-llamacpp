@@ -41,7 +41,7 @@ jobs:
       - name: Apply the XENO hooks (T3 + B243)
         run: |
           cp xeno_t3.c xeno_b243.c /tmp/llama.cpp/ggml/src/ggml-cpu/
-          cp integrations/llama.cpp-t3/xeno_t3_ggml_hook.c integrations/llama.cpp-t3/xeno_b243_ggml_hook.c integrations/llama.cpp-t3/xeno_spear_softmax_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
+          cp integrations/llama.cpp-t3/xeno_t3_ggml_hook.c integrations/llama.cpp-t3/xeno_b243_ggml_hook.c integrations/llama.cpp-t3/xeno_spear_softmax_hook.c integrations/llama.cpp-t3/xeno_kv_aging_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
           cd /tmp/llama.cpp
           git apply "$GITHUB_WORKSPACE/integrations/llama.cpp-t3/xeno_t3_ggml.patch"
       - name: Build (llama-cli, llama-perplexity, llama-quantize, llama-bench)
@@ -99,6 +99,18 @@ jobs:
         run: |
           XENO_SPEAR_SOFTMAX=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -p 16 -n 8 -r 3 -t "$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-xeno-spear.log"
+      - name: Tokens/s without XENO-KV (-fa off, paired baseline)
+        run: |
+          /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -p 16 -n 8 -r 3 -t "$(nproc)" -fa off 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-stock-faoff.log"
+      - name: Perplexity with XENO-KV aging evict (-fa off, the path where the softmax hook engages)
+        run: |
+          XENO_KV_EVICT=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -f docs/TERNARY_ENTROPY_CODEC.md -c 128 -t "$(nproc)" -fa off 2>&1 | grep 'Final estimate' | sed 's/^/[kv -fa off] /' | tee "$GITHUB_WORKSPACE/t3-results/ppl-kv-faoff.log"
+      - name: Tokens/s with XENO-KV aging evict (-fa off)
+        run: |
+          XENO_KV_EVICT=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -p 16 -n 8 -r 3 -t "$(nproc)" -fa off 2>&1 | tee "$GITHUB_WORKSPACE/t3-results/bench-kv-faoff.log"
       - name: Perplexity with -fa off (the only path where the softmax hook can engage)
         run: |
           /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
@@ -110,9 +122,9 @@ jobs:
           {
             echo '## T3 in llama.cpp - runner output'
             echo '```'
-            grep -hE '^\[1\]|Final estimate|\[XENO-T3\]|\[XENO-B243\]|\[XENO-B2\]' t3-results/ppl-stock.log t3-results/ppl-xeno-t3.log t3-results/ppl-xeno-b243.log t3-results/ppl-xeno-b2.log
+            grep -hE '^\[1\]|Final estimate|\[XENO-T3\]|\[XENO-B243\]|\[XENO-B2\]' t3-results/ppl-stock.log t3-results/ppl-xeno-t3.log t3-results/ppl-xeno-b243.log t3-results/ppl-xeno-b2.log t3-results/ppl-kv-faoff.log t3-results/ppl-faoff.log
             echo '--- llama-bench (pp16 / tg8, 3 repeats) ---'
-            cat t3-results/bench-stock.log t3-results/bench-xeno-t3.log t3-results/bench-xeno-b243.log t3-results/bench-xeno-b2.log
+            cat t3-results/bench-stock.log t3-results/bench-xeno-t3.log t3-results/bench-xeno-b243.log t3-results/bench-xeno-b2.log t3-results/bench-stock-faoff.log t3-results/bench-kv-faoff.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload logs

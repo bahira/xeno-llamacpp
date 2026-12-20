@@ -1,5 +1,20 @@
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 172789b..cc4c552 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -29,6 +29,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+     list (APPEND GGML_CPU_SOURCES
+         ggml-cpu/ggml-cpu.c
+         ggml-cpu/ggml-cpu.cpp
++        ggml-cpu/xeno_t3_ggml_hook.c
++        ggml-cpu/xeno_b243_ggml_hook.c
++        ggml-cpu/xeno_spear_softmax_hook.c
++        ggml-cpu/xeno_kv_aging_hook.c
+         ggml-cpu/repack.cpp
+         ggml-cpu/repack.h
+         ggml-cpu/hbm.cpp
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 56943f0..472ef64 100644
+index 56943f0..3765770 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1338,6 +1338,8 @@ static void ggml_compute_forward_mul_mat_scale(
@@ -31,27 +46,7 @@ index 56943f0..472ef64 100644
      const int32_t hint = ggml_get_op_params_i32(dst, 1);
      if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
          ggml_compute_forward_fwht(params, dst);
-diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
-index 172789b..4de0751 100644
---- a/ggml/src/ggml-cpu/CMakeLists.txt
-+++ b/ggml/src/ggml-cpu/CMakeLists.txt
-@@ -29,6 +29,9 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
-     list (APPEND GGML_CPU_SOURCES
-         ggml-cpu/ggml-cpu.c
-         ggml-cpu/ggml-cpu.cpp
-+        ggml-cpu/xeno_t3_ggml_hook.c
-+        ggml-cpu/xeno_b243_ggml_hook.c
-+        ggml-cpu/xeno_spear_softmax_hook.c
-         ggml-cpu/repack.cpp
-         ggml-cpu/repack.h
-         ggml-cpu/hbm.cpp
-diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
---- a/ggml/src/ggml-cpu/ggml-cpu.c
-+++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2090,8 +2090,13 @@ static void ggml_compute_forward(
-         case GGML_OP_DIAG:
-             {
-                 ggml_compute_forward_diag(params, tensor);
+@@ -2066,7 +2081,15 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              } break;
          case GGML_OP_SOFT_MAX:
              {
@@ -61,4 +56,142 @@ diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
 +                    return;
 +                }
                  ggml_compute_forward_soft_max(params, tensor);
++                void xeno_kv_aging_accum(const struct ggml_compute_params * params, struct ggml_tensor * tensor);
++                // XENO-KV aging: observe the softmax output, accumulate per-cell mass (XENO_KV_EVICT=1)
++                xeno_kv_aging_accum(params, tensor);
              } break;
+         case GGML_OP_SOFT_MAX_BACK:
+             {
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 80742ed..de3552f 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -14,6 +14,19 @@
+ #include <stdexcept>
+ #include <unordered_map>
+ 
++struct ggml_compute_params;
++extern "C" {
++extern int xeno_kv_n_cells;
++void xeno_kv_aging_accum(const struct ggml_compute_params *, struct ggml_tensor *);
++void xeno_kv_aging_step(int n_tokens);
++void xeno_kv_aging_reset_cells(const uint32_t * idxs, uint32_t n);
++void xeno_kv_aging_clear(void);
++float xeno_kv_aging_get(int cell);
++int xeno_kv_aging_engaged(void);
++void xeno_kv_aging_lock(int l);
++void xeno_kv_aging_ensure(int n);
++}
++
+ static bool ggml_is_power_of_2(int n) {
+     return (n & (n - 1)) == 0;
+ }
+@@ -426,6 +439,7 @@ void llama_kv_cache::clear(bool data) {
+         v_cells[s].reset();
+         v_heads[s] = 0;
+     }
++    if (getenv("XENO_KV_EVICT")) xeno_kv_aging_clear();
+ 
+     if (data) {
+         for (auto & [_, buf] : ctxs_bufs) {
+@@ -735,6 +749,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown()
+     return ret;
+ }
+ 
++static bool g_xeno_evict_pending = false;
++
+ llama_memory_context_ptr llama_kv_cache::init_batch(
+             llama_batch_allocr & balloc,
+             uint32_t n_ubatch,
+@@ -760,7 +776,51 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
+ 
+         auto sinfos = prepare(ubatches);
+         if (sinfos.empty()) {
+-            break;
++            if (getenv("XENO_KV_EVICT") && xeno_kv_aging_engaged() && n_stream == 1) {
++                uint32_t tot = 0;
++                for (auto & u : ubatches) tot += u.n_tokens;
++                xeno_kv_aging_lock(1);
++                xeno_kv_aging_step((int) tot);
++                auto evict_one = [this]() -> bool {
++                    if (n_stream != 1) return false;
++                    auto & cells = v_cells[0];
++                    const uint32_t n = (uint32_t) cells.size();
++                    xeno_kv_aging_ensure((int) n);
++                    llama_pos pmax = -1;
++                    for (uint32_t i = 0; i < n; i++) {
++                        if (cells.is_empty(i)) continue;
++                        llama_pos p = cells.pos_get(i);
++                        if (p > pmax) pmax = p;
++                    }
++                    int best = -1;
++                    float best_score = 0.0f;
++                    llama_pos best_pos = 0;
++                    bool any = false;
++                    for (uint32_t i = 0; i < n; i++) {
++                        if (cells.is_empty(i)) continue;
++                        llama_pos p = cells.pos_get(i);
++                        if (p >= pmax - 1) continue; /* last 2 resident positions: pinned */
++                        float s = xeno_kv_aging_get((int) i) + 4.5f * (p < 2 ? 1.0f : 0.0f);
++                        if (!any || s < best_score || (s == best_score && p < best_pos)) {
++                            any = true; best = (int) i; best_score = s; best_pos = p;
++                        }
++                    }
++                    if (!any) return false;
++                    llama_pos p = cells.pos_get((uint32_t) best);
++                    seq_rm(-1, p, p + 1);
++                    return true;
++                };
++                int guard = 0;
++                while (sinfos.empty() && ++guard <= 65536) {
++                    if (!evict_one()) break;
++                    sinfos = prepare(ubatches);
++                }
++                xeno_kv_aging_lock(0);
++                if (!sinfos.empty()) g_xeno_evict_pending = true;
++            }
++            if (sinfos.empty()) {
++                break;
++            }
+         }
+ 
+         return std::make_unique<llama_kv_cache_context>(
+@@ -784,6 +844,7 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
+ 
+ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+     llama_kv_cache::slot_info_vec_t res;
++    xeno_kv_n_cells = n_stream == 1 ? (int) v_cells[0].size() : 0;
+ 
+     struct state_t {
+         slot_info sinfo; // slot info for the ubatch
+@@ -845,6 +906,17 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
+         return {};
+     }
+ 
++    if (getenv("XENO_KV_EVICT")) {
++        uint32_t tot = 0;
++        for (const auto & ubatch : ubatches) tot += ubatch.n_tokens;
++        xeno_kv_aging_step((int) tot);
++        for (auto & si : res) {
++            for (uint32_t s = 0; s < si.n_stream(); ++s) {
++                xeno_kv_aging_reset_cells(si.idxs[s].data(), (uint32_t) si.idxs[s].size());
++            }
++        }
++    }
++
+     return res;
+ }
+ 
+@@ -889,6 +961,12 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+     }
+ 
+     if (do_shift) {
++        if (getenv("XENO_KV_EVICT") && g_xeno_evict_pending && n_stream == 1 && xeno_kv_aging_engaged()) {
++            g_xeno_evict_pending = false;
++            /* XENO-KV eviction already removed cells: keep positions untouched,
++             * skip the K-shift graph entirely. */
++            return updated;
++        }
+         if (!get_can_shift()) {
+             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
+         }
