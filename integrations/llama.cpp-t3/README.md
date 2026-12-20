@@ -7,7 +7,7 @@ Two hooks serve `TQ1_0` weights from a XENO stream inside
 | hook | env | format | measured (CI) |
 |---|---|---|---|
 | `xeno_t3_ggml_hook.c` | `XENO_T3=1` | entropy stream (1.56 b/w) | pp16 0.036x, tg8 0.153x of stock, 49.1 % RAM |
-| `xeno_b243_ggml_hook.c` | `XENO_B243=1` | fixed-rate SIMD stream (1.6 b/w) | PPL parity, pp16 1.03x, tg8 1.50x of stock (run 50562706046); see docs/VERIFIED.md |
+| `xeno_b243_ggml_hook.c` | `XENO_B243=1` | fixed-rate SIMD stream (1.6 b/w) | PPL parity, pp16 0.95x, tg8 1.14x of stock (run 50566293203); see docs/VERIFIED.md |
 
 Both repack a `GGML_TYPE_TQ1_0` tensor once (llama.cpp's own
 `dequantize_row_tq1_0` with the scale forced to 1 gives the trits; the real

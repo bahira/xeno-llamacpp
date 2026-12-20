@@ -29,6 +29,6 @@ Quick win first: M1 (small, unblocks M2).
 
 ## Final verdict
 
-XENO-B243 in llama.cpp is **correct and at decode parity with the stock TQ1_0 kernel** (1.04x in the measured run), at 1.6 b/w. It is not yet a decisive speed win, and it saves no RAM. The case for it stays: the only ternary format of the family with an exact SIMD dot close to the native kernel's speed.
+XENO-B243 v2 in llama.cpp is **at parity with the stock TQ1_0 kernel** at 1.6 b/w: pp16 0.95x, tg8 1.14x (run 50566293203, `-r 3`), PPL within the stock's float noise (+2.3 %, T3 +3.9 %). It is not a decisive end-to-end win and it saves no RAM (104.09 %). The kernel itself is 5.5-18.5x our own f32 dot path (bench runs) - the stock kernel is simply already excellent, and prefill is bandwidth-bound at the same bytes. The 8-row kernel wins the micro-bench but loses in the hook: measured is measured.
 
 - Issues: bahira/xeno-llamacpp#1 (hook), #2 (CI numbers), #3 (docs).

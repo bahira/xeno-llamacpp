@@ -179,10 +179,11 @@ exactly once per 8 planes - plane boundaries are always inside one block since
 both are 32-aligned. The hook repacks the TQ1_0 tensors at first use (104.09 %
 of the original RAM: f32 scales plus padding to 160-weight groups; TQ1_0 is
 already near-optimal at fixed rate, so B243's case is speed, not size).
-Measured with `XENO_B243=1` (t3-llamacpp.yml run 50562706046): PPL 6931.2 vs
-6819.4 stock (parity, float summation order), pp16 188.56 vs 183.15 t/s
-(1.03x), tg8 63.27 vs 42.15 t/s (**1.50x**) - see docs/VERIFIED.md section 8
-for the run history.
+Measured with `XENO_B243=1` (t3-llamacpp.yml run 50566293203, llama-bench -r 3): PPL 5732.0
+vs 5605.6 stock (parity, float summation order), pp16 395.06 vs 414.51 t/s (0.95x),
+tg8 93.00 vs 81.54 t/s (1.14x) - parity with the native kernel, not a decisive win;
+across five runs tg8 ranges 0.85-1.50x and pp16 0.94-1.03x. See docs/VERIFIED.md
+section 8 for the run history.
 
 ## Honest limits
 

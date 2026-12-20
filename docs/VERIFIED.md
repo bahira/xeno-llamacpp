@@ -120,20 +120,34 @@ unpacked ...bitnet.xenosidecar -> ...bitnet.rebuilt.gguf: 1,187,801,280 B, sha25
 - PPL differs by 1.3 %: the hook sums the dot in a different order than the stock AVX2 kernel - same model, different float rounding, not bit-exact.
 - Speed verdict: T3 in llama.cpp is 0.036x (pp16) / 0.153x (tg8) of stock - T3 is a storage/transfer format, not an inference one, until the decoder is vectorised.
 
-## 8. XENO-B243 hooked into llama.cpp (CI run 50562706046, runner)
+## 8. XENO-B243 hooked into llama.cpp (runner)
 
-`t3-llamacpp.yml` with `XENO_B243=1`: the v2 byte encoding (8-bit rescaled base-3, the TQ1_0 invariant), a 4-row int8 kernel with `maddubs`, the per-256 block sums of q8 removing the field offset, and the per-plane partial sums resolving the 160/256 scale (8 planes per block).
+`t3-llamacpp.yml` with `XENO_B243=1`: the v2 byte encoding (8-bit rescaled base-3, the TQ1_0 invariant), int8 activation per 256-block with its block sums, per-plane partial sums (8 planes per 256 scale block), 4 rows per kernel call.
+
+Headline (run 50566293203, llama-bench `-r 3`, avg ± std):
 
 | | stock | XENO-T3 | XENO-B243 |
 |---|---:|---:|---:|
-| PPL (run 50562706046) | 6819.4 | 7120.4 | **6931.2** |
-| pp16 (t/s) | 183.15 | 9.30 | **188.56 (1.03x)** |
-| tg8 (t/s) | 42.15 | 8.07 | **63.27 (1.50x)** |
+| PPL | 5605.6 | 5821.5 | **5732.0** |
+| pp16 (t/s) | 414.51 ± 2.10 | 15.39 ± 0.01 | **395.06 ± 3.40 (0.95x)** |
+| tg8 (t/s) | 81.54 ± 24.89 | 13.28 ± 0.03 | **93.00 ± 5.80 (1.14x)** |
 
-- Parity: the PPL differences are float summation order, not quantization (B243 +1.6 %, T3 +4.4 % against stock).
-- Prefill and decode are both at or above the stock TQ1_0 kernel in the same run: pp16 **1.03x**, tg8 **1.50x**. History of the same workflow: 0.48x / 1.04x with the 16-bit extraction (run 50557109306), 0.73x decode before pairing rows (run 50556152993). Runner instances differ up to ~2.7x, so the within-run ratios are the citable ones; the decode ratio has been >= 1.04x in every run with PPL parity.
-- Kernel side (`bench.yml`): 4-row int8 kernel **24835.8 Mw/s** (run 50561500235) and **64255.9 Mw/s** (run 50561819830) - 1.80-1.95x the 2-row kernel of the same run. The B243 self-test (exhaustive over 243 byte values x 5 digits) passes in CI (run 50561819830).
-- RAM is **104.09 %** of TQ1_0, not a win: f32 scales (0.125 b/w) plus padding to 160-weight groups. TQ1_0 is already near-optimal at fixed rate - B243's case is speed, not size.
+Run history - every run with PPL parity; the runner instance changes the absolutes, quote within-run ratios:
+
+| run | hook | pp16 | tg8 |
+|---|---|---:|---:|
+| 50556152993 | 2 rows, 16-bit digits | - | 0.73x |
+| 50557109306 | 2 rows, 16-bit digits | 0.48x | 1.04x |
+| 50562706046 | 4 rows, maddubs (`-r 1`) | 1.03x | 1.50x |
+| 50564876920 | 8 rows, maddubs (`-r 1`) | 0.94x | 0.85x |
+| 50566293203 | 4 rows, maddubs (`-r 3`) | **0.95x** | **1.14x** |
+
+- PPL: B243 differs from stock by -3.0 % to +2.3 % across runs (T3: 0 % to +4.4 %) - float summation order and q8 rounding, no systematic bias (mean ~+0.2 %). Stock PPL itself moves 5605-7067 between runner CPUs.
+- pp16 is at parity (0.94-1.03x): prefill is weight-bandwidth-bound and B243 reads the same bytes as TQ1_0 (0.2156 vs 0.211 B/w).
+- tg8 is 0.85-1.50x (mean ~1.1x): the kernel wins in isolation but the end-to-end gain is diluted by attention and the non-TQ1_0 tensors.
+- 8 rows win the micro-bench (1.92x the 4-row kernel) yet lose in the hook (0.85x) - the hook is the authority, not the micro-bench.
+- Kernel side (`bench.yml`): 4-row int8 22802.9-31484.3 Mw/s, 8-row 43314.2-60406.7 Mw/s across runner instances - every row doubling ~1.9x, 5.5-18.5x the f32 1-row dot. The B243 self-test (exhaustive over 243 byte values x 5 digits, plus the per-row weights-scale check) passes in CI.
+- RAM is **104.09 %** of TQ1_0: f32 scales (0.125 b/w) plus padding to 160-weight groups. TQ1_0 is already near-optimal at fixed rate - B243's case is speed, and its measured end-to-end speed is parity, not a win.
 
 ## Not verified here
 
