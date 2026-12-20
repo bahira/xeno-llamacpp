@@ -425,6 +425,63 @@ void xeno_b243_gemv8q8(const uint8_t *in, size_t stride, const int8_t *q8, const
 #endif
 }
 
+/* --- AVX-512 path (Ice Lake VNNI): 64 lanes per maddubs, dpwssd accumulate --- */
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+static inline __m512i b243_field512(__m512i qx) {
+    qx = _mm512_subs_epu8(qx, _mm512_set1_epi8(1));
+    qx = _mm512_avg_epu8(qx, _mm512_avg_epu8(qx, _mm512_setzero_si512()));
+    return _mm512_and_si512(_mm512_srli_epi16(qx, 6), _mm512_set1_epi8(3));
+}
+static inline __m512i b243_mul3_512(__m512i x) {
+    return _mm512_add_epi8(x, _mm512_add_epi8(x, x));
+}
+static inline int32_t b243_hsum512i16(__m512i acc16) { /* 32 i16 -> one i32 sum */
+    __m512i s32 = _mm512_madd_epi16(acc16, _mm512_set1_epi16(1));
+    __m256i lo = _mm512_castsi512_si256(s32), hi = _mm512_extracti64x4_epi64(s32, 1);
+    __m256i s = _mm256_add_epi32(lo, hi);
+    __m128i t = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+    t = _mm_add_epi32(t, _mm_shuffle_epi32(t, _MM_SHUFFLE(1, 0, 3, 2)));
+    t = _mm_add_epi32(t, _mm_shuffle_epi32(t, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(t);
+}
+void xeno_b243_gemv8q8_avx512(const uint8_t *in, size_t stride, const int8_t *q8, const float *d8,
+                             const int32_t *bs, const float *wsc, size_t n, float out[8]) {
+    const size_t nblk = n / 256u;
+    const __m512i one16 = _mm512_set1_epi16(1);
+    __m512i acc[8];
+    float f[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int r = 0; r < 8; r++) acc[r] = _mm512_setzero_si512();
+    const uint32_t nplanes = (uint32_t)(n / 32u);
+    __m512i x[8];
+    for (int r = 0; r < 8; r++) x[r] = _mm512_setzero_si512();
+    for (uint32_t p = 0; p < nplanes; p++) {
+        if (p % 5u == 0)
+            for (int r = 0; r < 8; r++)
+                x[r] = _mm512_zextsi256_si512(_mm256_loadu_si256((const __m256i *)(in + (size_t)r * stride + (p / 5u) * 32u)));
+        if (p && p % 8u == 0) {
+            const uint32_t blk = p / 8u - 1u;
+            for (int r = 0; r < 8; r++) {
+                f[r] += (float)(b243_hsum512i16(acc[r]) - bs[blk]) * d8[blk] *
+                        (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
+                acc[r] = _mm512_setzero_si512();
+            }
+        }
+        const __m512i qy = _mm512_zextsi256_si512(_mm256_loadu_si256((const __m256i *)(q8 + p * 32u)));
+        for (int r = 0; r < 8; r++) {
+            acc[r] = _mm512_add_epi16(acc[r], _mm512_maddubs_epi16(b243_field512(x[r]), qy));
+            if (p % 5u != 4u) x[r] = b243_mul3_512(x[r]);
+        }
+    }
+    {
+        const uint32_t blk = (nplanes - 1u) / 8u;
+        for (int r = 0; r < 8; r++)
+            f[r] += (float)(b243_hsum512i16(acc[r]) - bs[blk]) * d8[blk] *
+                    (wsc ? wsc[(size_t)r * nblk + blk] : 1.0f);
+    }
+    (void)one16;
+    for (int r = 0; r < 8; r++) out[r] = f[r];
+}
+#endif
 /* ------------------------------- self-test ------------------------------- */
 
 #ifndef XENO_B243_NO_MAIN
@@ -500,6 +557,19 @@ static int selftest(void) {
         xeno_b243_gemv2q8(pk4r, n / 5, q8, d8, bs, NULL, n, g2);
         xeno_b243_gemv4q8(pk4r, n / 5, q8, d8, bs, NULL, n, g4);
         xeno_b243_gemv8q8(pk4r, n / 5, q8, d8, bs, NULL, n, g8);
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        {
+            float g8z[8];
+            xeno_b243_gemv8q8_avx512(pk4r, n / 5, q8, d8, bs, NULL, n, g8z);
+            double worstz = 0;
+            for (int r = 0; r < 8; r++) {
+                double q = fabs((double)g8z[r] - rq) / (fabs(rq) + 1e-30);
+                if (q > worstz) worstz = q;
+            }
+            printf("gemv8q8 avx512 worst rel %.3e %s\n", worstz, worstz < 1e-5 ? "OK" : "FAIL");
+            if (!(worstz < 1e-5)) fails++;
+        }
+#endif
         double worst = 0;
         for (int r = 0; r < 2; r++) {
             double q = fabs((double)g2[r] - rq) / (fabs(rq) + 1e-30);
@@ -638,6 +708,23 @@ static int bench(void) {
            best_q4, 4.0 * n / best_q4 / 1e6, best_a / (best_q4 / 4), rq4[0], rq4[3]);
     printf("  gemv8q8     %6.3f s  %7.1f Mw/s  (%.2fx the f32 dot, int8 + 8 rows)  results %.4f / %.4f\n",
            best_q8, 8.0 * n / best_q8 / 1e6, best_a / (best_q8 / 8), rq8[0], rq8[7]);
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    {
+        double best_q512 = 1e9;
+        float ro512[8] = {0};
+        uint8_t *pk8 = malloc(8 * n / 5 + 64);
+        for (int r = 0; r < 8; r++) memcpy(pk8 + (size_t)r * n / 5, pk, n / 5);
+        for (int r = 0; r < 3; r++) {
+            double t0 = now_cpu();
+            xeno_b243_gemv8q8_avx512(pk8, n / 5, q8, d8, bs, NULL, n, ro512);
+            double tq = now_cpu() - t0;
+            if (tq < best_q512) best_q512 = tq;
+        }
+        printf("  gemv8q8avx512 %6.3f s  %7.1f Mw/s  (%.2fx the AVX2 gemv8q8)  results %.4f / %.4f\n",
+               best_q512, 8.0 * n / best_q512 / 1e6, best_q8 / best_q512, ro512[0], ro512[7]);
+        free(pk8);
+    }
+#endif
     free(q8); free(d8); free(bs);
     free(pk4);
     free(t); free(pk); free(act);

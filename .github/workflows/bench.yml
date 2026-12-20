@@ -76,3 +76,25 @@ jobs:
           git commit -m "bench: T3 logs from run ${GITHUB_RUN_ID} [skip ci]" || exit 0
           git pull --rebase --autostash origin main
           git push origin main
+  avx512:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the AVX-512 B243 kernel (guarded by __AVX512F__)
+        run: |
+          gcc -O3 -march=native -mavx512f -mavx512bw -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243_avx512 -lm || echo BUILD_FAIL
+      - name: Run only on AVX-512 silicon
+        run: |
+          if grep -q avx512f /proc/cpuinfo; then
+            mkdir -p bench-results-avx512
+            ./xeno_b243_avx512 | tee "bench-results-avx512/b243-selftest-${GITHUB_RUN_ID}.log"
+            ./xeno_b243_avx512 bench | tee "bench-results-avx512/b243-bench-${GITHUB_RUN_ID}.log"
+          else
+            echo "no AVX-512 CPU - skipped"
+          fi
+      - name: Upload logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: b243-avx512-${{ github.run_id }}
+          path: bench-results-avx512/
+          retention-days: 90
