@@ -117,6 +117,12 @@ jobs:
             -f docs/TERNARY_ENTROPY_CODEC.md -c 64 -t "$(nproc)" -fa off 2>&1 | grep 'Final estimate' | sed 's/^/[stock c64] /'
           XENO_KV_EVICT=1 XENO_KV_EVICT_DEBUG=1 /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
             -f docs/TERNARY_ENTROPY_CODEC.md -c 64 -t "$(nproc)" -fa off 2>&1 | grep -E 'Final estimate|XENO-KV' | sed 's/^/[kv c64] /'
+      - name: Overflow bench paired (-p 4096, forces cache full mid-run)
+        run: |
+          /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -p 4096 -n 8 -r 1 -t "$(nproc)" -fa off 2>&1 | grep -E 'pp|tg' | sed 's/^/[stock ovf] /'
+          XENO_KV_EVICT=1 XENO_KV_EVICT_DEBUG=1 /tmp/llama.cpp/build/bin/llama-bench -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
+            -p 4096 -n 8 -r 1 -t "$(nproc)" -fa off 2>&1 | grep -E 'pp|tg|XENO-KV' | sed 's/^/[kv ovf] /'
       - name: Perplexity with -fa off (the only path where the softmax hook can engage)
         run: |
           /tmp/llama.cpp/build/bin/llama-perplexity -m ~/.cache/xeno-models/qwen05-tq1_0.gguf \
