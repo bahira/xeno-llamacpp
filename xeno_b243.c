@@ -33,7 +33,9 @@
  * the digit extraction is one shift plus a mask instead of a mul3 chain. Layout
  * and kernels below the AVX-512 block; B243 is untouched.
  */
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -274,6 +276,27 @@ float xeno_b243_dotq8(const uint8_t *in, const int8_t *q8, const float *d8, size
 #define B243_ONE16_DECL()        const __m256i one16 = _mm256_set1_epi16(1)
 #endif
 
+/* Scalar wsc-aware reference for non-AVX2 targets: matches the AVX2 path's
+ * per-256-element block weight scale multiplication (wsc[blk]). */
+#if !defined(__AVX2__)
+static float xeno_b243_dotq8_wsc_scalar(const uint8_t *in, const int8_t *q8,
+                                        const float *d8, const float *wsc, size_t n) {
+    uint8_t trits[B243_GROUP];
+    float acc = 0.0f;
+    for (size_t g = 0; g < n; g += B243_GROUP) {
+        xeno_b243_unpack(in + (g / B243_GROUP) * 32, B243_GROUP, trits);
+        for (uint32_t p = 0; p < 5; p++) {
+            const size_t blk = (g / 32u + p) / 8u;
+            int64_t s = 0;
+            for (uint32_t i = 0; i < 32; i++)
+                s += ((int)trits[p * 32 + i] - 1) * (int)q8[g + p * 32 + i];
+            acc += (float)s * d8[blk] * (wsc ? wsc[blk] : 1.0f);
+        }
+    }
+    return acc;
+}
+#endif
+
 /* AVX2 int8 dot, one row: maddubs on the 8-bit digit fields; the field's +1
  * offset is removed per 256-block with the block sums of q8 (bs). */
 float xeno_b243_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8,
@@ -304,8 +327,7 @@ float xeno_b243_dotq8_avx2(const uint8_t *in, const int8_t *q8, const float *d8,
     return accf;
 #else
     (void)bs;
-    (void)wsc;
-    return xeno_b243_dotq8(in, q8, d8, n);
+    return xeno_b243_dotq8_wsc_scalar(in, q8, d8, wsc, n);
 #endif
 }
 
@@ -349,9 +371,9 @@ void xeno_b243_gemv2q8(const uint8_t *in, size_t stride, const int8_t *q8, const
     out[1] = fb;
 #else
     (void)bs;
-    (void)wsc;
-    out[0] = xeno_b243_dotq8(in, q8, d8, n);
-    out[1] = xeno_b243_dotq8(in + stride, q8, d8, n);
+    const size_t nblk = n / 256u;
+    out[0] = xeno_b243_dotq8_wsc_scalar(in, q8, d8, wsc, n);
+    out[1] = xeno_b243_dotq8_wsc_scalar(in + stride, q8, d8, wsc ? wsc + nblk : NULL, n);
 #endif
 }
 
@@ -394,8 +416,10 @@ void xeno_b243_gemv4q8(const uint8_t *in, size_t stride, const int8_t *q8, const
     for (int r = 0; r < 4; r++) out[r] = f[r];
 #else
     (void)bs;
-    (void)wsc;
-    for (int r = 0; r < 4; r++) out[r] = xeno_b243_dotq8(in + (size_t)r * stride, q8, d8, n);
+    const size_t nblk = n / 256u;
+    for (int r = 0; r < 4; r++)
+        out[r] = xeno_b243_dotq8_wsc_scalar(in + (size_t)r * stride, q8, d8,
+                                            wsc ? wsc + (size_t)r * nblk : NULL, n);
 #endif
 }
 
@@ -438,8 +462,10 @@ void xeno_b243_gemv8q8(const uint8_t *in, size_t stride, const int8_t *q8, const
     for (int r = 0; r < 8; r++) out[r] = f[r];
 #else
     (void)bs;
-    (void)wsc;
-    for (int r = 0; r < 8; r++) out[r] = xeno_b243_dotq8(in + (size_t)r * stride, q8, d8, n);
+    const size_t nblk = n / 256u;
+    for (int r = 0; r < 8; r++)
+        out[r] = xeno_b243_dotq8_wsc_scalar(in + (size_t)r * stride, q8, d8,
+                                            wsc ? wsc + (size_t)r * nblk : NULL, n);
 #endif
 }
 

@@ -1,5 +1,7 @@
 CC      ?= gcc
-CFLAGS  ?= -O3 -march=native -mbmi2 -Wall -Wextra
+ARCH    := $(shell uname -m)
+SIMD    := $(if $(filter x86_64 amd64,$(ARCH)),-mbmi2,)
+CFLAGS  ?= -O3 -march=native $(SIMD) -Wall -Wextra
 LDLIBS  ?= -lm
 
 test_xeno_types: test_xeno_types.c xeno_ggml_types.h xeno_q6q8.h

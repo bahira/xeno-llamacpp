@@ -19,7 +19,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 #include "xeno_q6q8.h"
 
 #define QK_XENO 32
@@ -93,6 +95,7 @@ static inline float xeno_vec_dot_q8_f32(int n, const block_xeno_q8 *vx, const fl
     return s;
 }
 
+#if defined(__AVX2__)
 static inline float xeno_hsum256(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
     lo = _mm_add_ps(lo, hi);
@@ -100,9 +103,12 @@ static inline float xeno_hsum256(__m256 v) {
     sh = _mm_movehl_ps(sh, sums);
     return _mm_cvtss_f32(_mm_add_ss(sums, sh));
 }
+#endif
 
 // AVX2 Q8 dot: decode 8 weights to float lanes, mask zero codes, FMA.
+// Falls back to the scalar reference on non-AVX2 targets.
 static inline float xeno_vec_dot_q8_f32_avx2(int n, const block_xeno_q8 *vx, const float *y, const xq_lut *L) {
+#if defined(__AVX2__)
     int lut32[16];
     for (int i = 0; i < 16; i++) lut32[i] = L->exp_lut[i];
     const __m256i vc = _mm256_set1_epi32(15), v7 = _mm256_set1_epi32(7), v8 = _mm256_set1_epi32(8);
@@ -127,6 +133,9 @@ static inline float xeno_vec_dot_q8_f32_avx2(int n, const block_xeno_q8 *vx, con
         }
     }
     return xeno_hsum256(acc);
+#else
+    return xeno_vec_dot_q8_f32(n, vx, y, L);
+#endif
 }
 
 #endif
