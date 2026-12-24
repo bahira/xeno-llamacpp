@@ -154,6 +154,16 @@ gcc -O3 -march=native -mbmi2 test_xeno_types.c -o test_xeno_types -lm
 
 Exits 0 when every check passes.
 
+## DGX Spark CUDA (`XENO-B243` on `GB10 sm_121`)
+
+Zero-dependency CUDA C++17 base-243 ternary GEMV kernel (`cuda/xeno_b243_cuda.cu`, `1.60 bpp`, `B243_GROUP=160`) with `d_lut243[256][5]` in `__constant__` + `__shared__`, 243/243 host decode self-test, and benchmark shapes `4096×4160`, `8192×8160`, `16384×8160`:
+
+```bash
+git pull && bash cuda/dgx_spark_bench.sh
+```
+
+CI compiles with real `nvcc` (`nvidia/cuda:12.4.0-devel-ubuntu22.04`) across `sm_80`, `sm_90`, and PTX `compute_90` (`.github/workflows/cuda-compile.yml`).
+
 ## License
 
 MIT.
