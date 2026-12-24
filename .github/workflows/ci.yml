@@ -48,3 +48,53 @@ jobs:
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             xeno_sidecar.c -o xeno_sidecar_asan -lm
           ./xeno_sidecar_asan
+
+  build-and-run-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          uname -m
+          gcc --version
+
+      - name: Build (strict, portable ARM64 flags)
+        run: |
+          gcc -O2 -mcpu=native -Wall -Wextra -Werror test_xeno_types.c -o test_xeno_types -lm
+          gcc -O2 -mcpu=native -Wall -Wextra -Werror xeno_sidecar.c -o xeno_sidecar -lm
+          gcc -O2 -mcpu=native -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3 -lm
+          gcc -O2 -mcpu=native -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243 -lm
+
+      - name: Type tests
+        run: ./test_xeno_types
+
+      - name: Sidecar self-test
+        run: ./xeno_sidecar
+
+      - name: Ternary entropy codec self-test
+        run: ./xeno_t3
+
+      - name: Base-243 scalar self-test
+        run: ./xeno_b243
+
+      - name: Ternary entropy codec bench
+        run: ./xeno_t3 bench
+
+      - name: ASAN/UBSAN (ARM64)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          gcc -O2 -mcpu=native -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            test_xeno_types.c -o test_xeno_types_asan -lm
+          ./test_xeno_types_asan
+          gcc -O2 -mcpu=native -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            xeno_sidecar.c -o xeno_sidecar_asan -lm
+          ./xeno_sidecar_asan
+          gcc -O2 -mcpu=native -Wall -Wextra -Werror -std=c99 \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            xeno_b243.c -o xeno_b243_asan -lm
+          ./xeno_b243_asan
+
