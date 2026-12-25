@@ -8,7 +8,7 @@ name: bench
 on:
   push:
     branches: [main]
-    paths: ['xeno_t3.c', 'xeno_b243.c', '.github/workflows/bench.yml']
+    paths: ['xeno_t3.c', 'xeno_b243.c', 'tools/bench_ci.py', '.github/workflows/bench.yml']
   workflow_dispatch:
     inputs:
       commit:
@@ -123,3 +123,20 @@ jobs:
           name: b243-vnni-${{ github.run_id }}
           path: bench-results-vnni/
           retention-days: 90
+
+  synergy-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unified Q6/Q8 + T3 + B243 + BF16 synergy benchmark
+        run: |
+          python3 tools/bench_ci.py --out xeno-llamacpp-bench.json --markdown bench-summary.md
+          cat bench-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xeno-llamacpp-bench
+          path: xeno-llamacpp-bench.json
+
