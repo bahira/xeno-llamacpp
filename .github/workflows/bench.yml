@@ -115,8 +115,12 @@ jobs:
           mkdir -p bench-results-vnni
           run xeno_b243_avx2 "bench-results-vnni/b243-selftest-avx2-${GITHUB_RUN_ID}.log"
           run "xeno_b243_avx2 bench" "bench-results-vnni/b243-bench-avx2-${GITHUB_RUN_ID}.log"
-          run xeno_b243_vnni "bench-results-vnni/b243-selftest-vnni-${GITHUB_RUN_ID}.log"
-          run "xeno_b243_vnni bench" "bench-results-vnni/b243-bench-vnni-${GITHUB_RUN_ID}.log"
+          if grep -qE 'avx512vnni|avx_vnni|avxvnni' /proc/cpuinfo; then
+            run xeno_b243_vnni "bench-results-vnni/b243-selftest-vnni-${GITHUB_RUN_ID}.log"
+            run "xeno_b243_vnni bench" "bench-results-vnni/b243-bench-vnni-${GITHUB_RUN_ID}.log"
+          else
+            echo "no AVX-VNNI CPU - skipped"
+          fi
       - name: Upload logs
         uses: actions/upload-artifact@v4
         with:
