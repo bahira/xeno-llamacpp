@@ -1,0 +1,5 @@
+{
+  "skip_avx512_paths": [
+    ".github/workflows/bench.yml"
+  ]
+}
