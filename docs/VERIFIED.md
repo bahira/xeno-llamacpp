@@ -176,3 +176,27 @@ Run history - every run with PPL parity; the runner instance changes the absolut
 | ASAN/UBSAN clean | UNVERIFIABLE locally (CI) |
 | Q6/Q8 usable for inference (PPL) | NO: re-measured 22.4984x (Q6) / 14.8595x (Q8) - section 4 |
 | Lossless GGUF sidecar ratio 66.68 % | UNVERIFIABLE here (no GGUF model) |
+
+## 9. Qwen3.5-0.8B CPU Pareto & KV-cache quantization (`llama.cpp b13721`, 2026-12-26)
+
+Measured sequentially on 4 vCPU Intel Xeon @ 2.30 GHz (AVX2/FMA/BMI2, `libggml-cpu-haswell.so`, `-t 4 -fa 1 -p 128 -n 64 -r 3`), perplexity on a 2.8 KB technical prose file (`-c 256 --chunks 2`):
+
+| GGUF | Size | `pp128` (t/s) | `tg64` (t/s) | PPL (`eval.txt`) | Coherence (`-no-cnv`) |
+|---|---:|---:|---:|---:|---|
+| `BF16` | 1.44 GiB | 95.37 ± 2.33 | 15.89 ± 0.36 | 82.5970 ± 17.60 | sharp |
+| `Q8_0` | 784.52 MiB | 128.43 ± 5.92 | **29.24 ± 0.25** | **82.8282 ± 17.65 (+0.28 %)** | sharp |
+| `Q4_0` | 526.50 MiB | 148.11 ± 0.75 | **33.81 ± 1.15** *(solo: 37.19 ± 0.37)* | 94.2854 ± 20.15 | sharp |
+| `Q3_K_S` | 409.88 MiB | 167.76 ± 2.67 | 31.74 ± 1.34 | 112.3620 ± 24.18 | — |
+| `UD-Q2_K_XL` | 387.91 MiB | 162.39 ± 1.09 | 28.29 ± 0.28 | 110.2710 ± 23.13 | fluent, imprecise |
+| `UD-IQ2_XXS` | 312.10 MiB | **171.26 ± 5.15** | 26.06 ± 0.31 | 321.9372 ± 72.38 | degenerate loop |
+
+Long-context KV-cache quantization (`Q4_0`, `-t 4 -fa 1 -d 4096 -p 128 -n 32 -r 3`):
+
+| KV types (`-ctk` / `-ctv`) | `pp128 @ d4096` (t/s) | `tg32 @ d4096` (t/s) | vs `f16` |
+|---|---:|---:|---:|
+| `f16` / `f16` | 117.38 ± 4.21 | 24.60 ± 0.37 | 1.00x |
+| **`q8_0` / `q8_0`** | 116.30 ± 6.37 | **28.02 ± 0.60** | **+13.9 %** |
+| `q4_0` / `q4_0` | 115.48 ± 4.98 | 20.64 ± 0.35 | -16.1 % |
+
+Recommended CPU preset: `Q4_0 -fa 1 -ctk q8_0 -ctv q8_0` for max decode speed, or `Q8_0 -fa 1` for near-lossless perplexity (+0.28 % vs BF16, 1.84x faster decode).
+
