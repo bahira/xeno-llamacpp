@@ -289,7 +289,7 @@ static int xhkv_append(XhkvSidecar *s, const float *k, const float *v, const int
 }
 
 typedef struct { double ub; uint32_t id; } Cand;
-typedef struct { float sc; uint64_t gidx; int32_t pos; } TopItem;
+typedef struct { uint64_t gidx; float sc; int32_t pos; } TopItem;
 static int cmp_cand(const void *a, const void *b) {
     const Cand *ca = (const Cand *)a, *cb = (const Cand *)b;
     if (ca->ub > cb->ub) return -1;

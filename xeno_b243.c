@@ -250,6 +250,9 @@ void xeno_b243_block_sums(const int8_t *q8, size_t n, int32_t *bs) {
 
 /* Reference: per plane, d8[plane] * sum(val_i * q_i), val = digit - 1, in int64. */
 float xeno_b243_dotq8(const uint8_t *in, const int8_t *q8, const float *d8, size_t n) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     uint8_t trits[B243_GROUP];
     float acc = 0;
     for (size_t g = 0; g < n; g += B243_GROUP) {
@@ -563,6 +566,9 @@ void xeno_b2_unpack(const uint8_t *in, size_t n, uint8_t *trits) {
  * the kernels - that is the check, not a bug. */
 float xeno_b2_dotq8_ref(const uint8_t *in, const int8_t *q8, const float *d8,
                         const int32_t *bs, const float *wsc, size_t n) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     uint8_t trits[128];
     float acc = 0;
     for (size_t c = 0; c < n; c += 128) {
@@ -572,7 +578,9 @@ float xeno_b2_dotq8_ref(const uint8_t *in, const int8_t *q8, const float *d8,
             for (uint32_t i = 0; i < 32; i++)
                 s += ((int)trits[j * 32 + i] - 1) * (int)q8[c + j * 32 + i];
             const size_t blk = (c + j * 32u) / 256u;
-            acc += (float)s * d8[blk] * (wsc ? wsc[blk] : 1.0f);
+            float term = (float)s * d8[blk];
+            if (wsc) term *= wsc[blk];
+            acc += term;
         }
     }
     (void)bs;

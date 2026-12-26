@@ -18,6 +18,7 @@ jobs:
         run: |
           gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror test_xeno_types.c -o test_xeno_types -lm
           gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror xeno_sidecar.c -o xeno_sidecar -lm
+          gcc -O3 -march=native -mbmi2 -Wall -Wextra -Werror -DNDEBUG -std=c99 -ffp-contract=off xeno_hkv_sidecar.c -o xeno_hkv_sidecar -lm
           gcc -O2 -march=native -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3 -lm
           gcc -O2 -march=native -mavx2 -mfma -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243 -lm
 
@@ -27,6 +28,9 @@ jobs:
       - name: Sidecar self-test
         run: ./xeno_sidecar
 
+      - name: HKV L4 sidecar self-test
+        run: ./xeno_hkv_sidecar
+
       - name: Ternary entropy codec self-test
         run: ./xeno_t3
 
@@ -35,6 +39,18 @@ jobs:
 
       - name: Ternary entropy codec bench
         run: ./xeno_t3 bench
+
+      - name: Clang strict build & self-test
+        run: |
+          if command -v clang >/dev/null 2>&1; then
+            clang -O3 -mavx2 -mfma -mbmi2 -Wall -Wextra -Werror test_xeno_types.c -o test_xeno_types_clang -lm && ./test_xeno_types_clang
+            clang -O3 -mavx2 -mfma -mbmi2 -Wall -Wextra -Werror xeno_sidecar.c -o xeno_sidecar_clang -lm && ./xeno_sidecar_clang
+            clang -O3 -mavx2 -mfma -mbmi2 -Wall -Wextra -Werror -DNDEBUG -std=c99 -ffp-contract=off xeno_hkv_sidecar.c -o xeno_hkv_sidecar_clang -lm && ./xeno_hkv_sidecar_clang
+            clang -O3 -mavx2 -mfma -mbmi2 -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3_clang -lm && ./xeno_t3_clang
+            clang -O3 -mavx2 -mfma -mbmi2 -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243_clang -lm && ./xeno_b243_clang
+          else
+            echo "clang not installed; skipping"
+          fi
 
       - name: ASAN/UBSAN
         env:
@@ -48,6 +64,10 @@ jobs:
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             xeno_sidecar.c -o xeno_sidecar_asan -lm
           ./xeno_sidecar_asan
+          gcc -O2 -march=native -mbmi2 -Wall -Wextra -Werror -std=c99 -ffp-contract=off \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            xeno_hkv_sidecar.c -o xeno_hkv_sidecar_asan -lm
+          ./xeno_hkv_sidecar_asan
 
   build-and-run-arm64:
     runs-on: ubuntu-24.04-arm
@@ -63,6 +83,7 @@ jobs:
         run: |
           gcc -O2 -mcpu=native -Wall -Wextra -Werror test_xeno_types.c -o test_xeno_types -lm
           gcc -O2 -mcpu=native -Wall -Wextra -Werror xeno_sidecar.c -o xeno_sidecar -lm
+          gcc -O3 -mcpu=native -Wall -Wextra -Werror -DNDEBUG -std=c99 -ffp-contract=off xeno_hkv_sidecar.c -o xeno_hkv_sidecar -lm
           gcc -O2 -mcpu=native -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3 -lm
           gcc -O2 -mcpu=native -Wall -Wextra -Werror -std=c99 xeno_b243.c -o xeno_b243 -lm
 
@@ -71,6 +92,9 @@ jobs:
 
       - name: Sidecar self-test
         run: ./xeno_sidecar
+
+      - name: HKV L4 sidecar self-test
+        run: ./xeno_hkv_sidecar
 
       - name: Ternary entropy codec self-test
         run: ./xeno_t3
@@ -93,6 +117,10 @@ jobs:
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             xeno_sidecar.c -o xeno_sidecar_asan -lm
           ./xeno_sidecar_asan
+          gcc -O2 -mcpu=native -Wall -Wextra -Werror -std=c99 -ffp-contract=off \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            xeno_hkv_sidecar.c -o xeno_hkv_sidecar_asan -lm
+          ./xeno_hkv_sidecar_asan
           gcc -O2 -mcpu=native -Wall -Wextra -Werror -std=c99 \
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             xeno_b243.c -o xeno_b243_asan -lm
